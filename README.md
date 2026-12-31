@@ -126,16 +126,25 @@ What exists today, verified against the repository:
   `GET /health` (liveness) and `GET /ready` (readiness);
 - a consistent application error contract and central Fastify error
   handler;
+- the **Community domain** implemented as internal application services:
+  validation, a repository interface, a Prisma/PostgreSQL adapter, and a
+  `CommunityService` supporting create, get-by-id, get-by-slug, bounded
+  cursor pagination, and update — **not yet exposed over HTTP**;
 - a Prisma schema and initial migration for Community, Wallet, Member,
-  Membership, RoleDefinition and RoleAssignment — **no application code
-  queries the database yet**;
+  Membership, RoleDefinition and RoleAssignment. Only Community is
+  currently exercised by application code;
 - PostgreSQL and Redis local infrastructure via Docker Compose
   (Redis is provisioned but not yet consumed by application code);
-- CI validation including Prisma client generation and schema validation.
+- unit tests plus a real-PostgreSQL integration suite (runs in CI against
+  a disposable database);
+- CI validation including Prisma client generation, schema validation,
+  migrations and integration tests.
 
-What does **not** exist yet: domain services, business HTTP endpoints,
-authentication/authorisation, pass issuance, access evaluation wiring,
-Redis usage, and Soroban contracts.
+What does **not** exist yet: authenticated business HTTP endpoints,
+authentication/authorisation, Members/Roles/Passes/Access services, pass
+issuance, access evaluation wiring, Redis usage, and Soroban contracts.
+Community operations are internal services only; they must not be exposed
+publicly before authentication and community-level authorisation exist.
 
 Additional functionality is being added through scoped contributor issues.
 
@@ -172,8 +181,14 @@ guildpass-core/
 │           ├── src/errors/              # AppError contract + error handler
 │           ├── src/routes/              # HTTP routes (/health, /ready)
 │           ├── src/plugins/             # Fastify plugins (correlation ID)
+│           ├── src/modules/
+│           │   └── communities/         # Community domain: contracts,
+│           │                             # validation, pagination,
+│           │                             # repository interface, service
 │           ├── src/infrastructure/
-│           │   └── database/            # Prisma client + readiness probe
+│           │   └── database/            # Prisma client, readiness probe,
+│           │                             # Prisma repository adapters
+│           ├── src/container.ts         # service composition root
 │           ├── src/types/               # Fastify type augmentations
 │           └── prisma/                  # schema + migrations
 │
@@ -206,10 +221,69 @@ guildpass-core/
 └── README.md
 ```
 
-Domain modules (communities, members, memberships, roles, passes, access,
-activity) will be added under `apps/api/src/modules/` as their
-implementations land, and Soroban contracts under `contracts/` when the
-blockchain work begins.
+Domain modules are added under `apps/api/src/modules/` as their
+implementations land — `communities/` is the first — and Soroban contracts
+under `contracts/` when the blockchain work begins. Each module follows
+the same boundary pattern: domain contracts and services depend on
+repository interfaces only; Prisma details stay inside
+`infrastructure/database/` adapters.
+
+---
+
+# Community Domain
+
+`Community` is the canonical internal entity (Prisma model `Community`,
+domain type `@guildpass/shared-types` `Community`). **"Guild" is a
+product-facing alias** for Community in frontend/SDK terminology — it is
+not a separate entity and has no dedicated model.
+
+## Implemented operations (internal services, no HTTP endpoints yet)
+
+`CommunityService` (`apps/api/src/modules/communities/`) supports:
+
+- `create({ name, slug })` — both fields required; slug must already be
+  canonical (lowercase `a-z0-9` segments joined by single hyphens,
+  3–48 chars). Slugs are **explicitly supplied**, never auto-generated;
+  uniqueness is enforced by the PostgreSQL `slug @unique` constraint and
+  violations surface as `CONFLICT` — concurrent duplicate creates cannot
+  both succeed.
+- `getById(id)` / `getBySlug(slug)` — `RESOURCE_NOT_FOUND` when absent.
+- `list({ cursor?, limit? })` — bounded keyset pagination ordered by
+  `(createdAt, id)`; default page size 20, maximum 100; opaque
+  base64url cursor (unsigned — cursors are positions, not a security
+  boundary). Rows inserted before the cursor position won't appear on
+  later pages; rows inserted after it may.
+- `update(id, { name?, slug? })` — at least one mutable field required;
+  `id`, `createdAt`, `updatedAt` are immutable; empty updates and unknown
+  fields are rejected with `VALIDATION_FAILED`.
+
+Name rules: string, trimmed, 1–100 Unicode code points, no control
+characters.
+
+## Persistence
+
+`PrismaCommunityRepository` maps Prisma records to domain entities,
+translates P2002 slug violations to `CONFLICT` and P2025 to not-found.
+There are no pre-check-then-insert races: uniqueness is the database's
+job. No deletion is implemented (requires a lifecycle decision covering
+memberships, roles and audit history).
+
+## Testing
+
+- **Unit tests** (`community.service.test.ts`, 25 tests) use an in-memory
+  fake repository — they verify service/validation/pagination logic, not
+  PostgreSQL behaviour.
+- **Integration tests** (`community.repository.integration.test.ts`)
+  run against a real disposable PostgreSQL database: migrations via
+  `prisma migrate deploy`, CRUD persistence, DB-level slug uniqueness,
+  concurrent-create conflict, pagination over persisted rows, and
+  disconnect/reconnect durability.
+
+To run the integration suite locally, point `DATABASE_URL_TEST` at a
+throwaway database whose name contains `test` (see `.env.example`).
+Without it the suite reports an explicit skip — it never counts as
+passing. CI provides a `postgres:15` service and executes the suite on
+Node.js 24.
 
 ---
 

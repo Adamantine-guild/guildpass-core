@@ -3,4 +3,5 @@ export interface Community {
   name: string;
   slug: string;
   createdAt: Date;
+  updatedAt: Date;
 }

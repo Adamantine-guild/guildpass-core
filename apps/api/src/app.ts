@@ -3,16 +3,24 @@ import { correlationPlugin } from "./plugins/correlation.js";
 import { registerErrorHandling } from "./errors/error-handler.js";
 import { healthRoutes } from "./routes/health.js";
 import { prisma } from "./infrastructure/database/client.js";
+import { createServices } from "./container.js";
+import type { AppServices } from "./container.js";
 import type { DatabaseClient } from "./infrastructure/database/client.js";
 
 export interface BuildAppOptions {
   /**
-   * Database client used by readiness probes (and, later, repositories).
-   * Defaults to the shared Prisma singleton; tests should inject a fake.
+   * Database client used by readiness probes. Defaults to the shared
+   * Prisma singleton; tests should inject a fake.
    */
   database?: DatabaseClient;
   /** Override the readiness probe timeout (mainly for tests). */
   readinessTimeoutMs?: number;
+  /**
+   * Composed application services. Defaults to services backed by the
+   * shared Prisma client; tests may inject fakes via `createServices`
+   * alternatives or construct services directly.
+   */
+  services?: AppServices;
 }
 
 export function buildApp(options: BuildAppOptions = {}) {
@@ -21,6 +29,7 @@ export function buildApp(options: BuildAppOptions = {}) {
   });
 
   const database = options.database ?? prisma;
+  const services = options.services ?? createServices(prisma);
 
   registerErrorHandling(app);
   app.register(correlationPlugin);
@@ -28,6 +37,8 @@ export function buildApp(options: BuildAppOptions = {}) {
     database,
     readinessTimeoutMs: options.readinessTimeoutMs
   });
+
+  app.decorate("services", services);
 
   // Graceful shutdown: release the database connection pool when the
   // Fastify instance closes. Injected fakes without $disconnect are skipped.

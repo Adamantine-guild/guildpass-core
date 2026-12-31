@@ -12,12 +12,15 @@ This document explains the current architectural direction, major components, sy
 > - **Implemented:** the pnpm workspace, `packages/*` utility libraries
 >   (each independently tested, none yet composed into services), the
 >   Fastify API skeleton with `/health` (liveness) and `/ready`
->   (readiness), the application error contract, Prisma schema + initial
->   migration, and CI validation.
-> - **Designed but not implemented:** domain modules under
->   `apps/api/src/modules/`, repository interfaces and adapters,
->   authentication/authorisation, business endpoints, Redis usage, events,
->   and Soroban contracts under `contracts/`.
+>   (readiness), the application error contract, the **Community domain**
+>   (contracts, validation, repository interface, `CommunityService`,
+>   Prisma adapter — internal services only, no HTTP routes), Prisma
+>   schema + initial migration, unit tests and a PostgreSQL integration
+>   suite, and CI validation including migrations.
+> - **Designed but not implemented:** HTTP routes for domain operations,
+>   remaining domain modules (members, roles, passes, access, activity),
+>   authentication/authorisation, Redis usage, events, and Soroban
+>   contracts under `contracts/`.
 >
 > Sections describing domain behaviour (membership flows, policy
 > evaluation services, governance services, etc.) describe the target
@@ -95,8 +98,13 @@ guildpass-core/
 │           ├── errors/               # AppError contract + error handler
 │           ├── routes/               # HTTP routes (/health, /ready)
 │           ├── plugins/              # Fastify plugins (correlation ID)
+│           ├── modules/
+│           │   └── communities/      # Community domain (implemented):
+│           │                         # types, validation, pagination,
+│           │                         # repository interface, service
 │           ├── infrastructure/
-│           │   └── database/         # Prisma client factory + readiness
+│           │   └── database/         # Prisma client, readiness, adapters
+│           ├── container.ts          # service composition root
 │           └── types/                # Fastify type augmentations
 │
 ├── packages/
@@ -114,10 +122,16 @@ guildpass-core/
 └── package.json
 ```
 
+Implemented so far: `apps/api/src/modules/communities/` — the first
+domain module, following the boundary pattern above (domain contracts +
+service depend on a repository interface; the Prisma adapter lives in
+`infrastructure/database/`). Community operations are internal services
+only — no HTTP routes exist for them yet.
+
 Planned additions as implementation proceeds:
 
 ```text
-apps/api/src/modules/<domain>/        # domain services per bounded context
+apps/api/src/modules/<domain>/        # further domain services
 apps/api/src/modules/<domain>/routes # HTTP routes per bounded context
 contracts/soroban/                    # Soroban contracts (future)
 tests/                                # cross-package integration tests (future)
@@ -904,7 +918,10 @@ Typecheck
 Build
      │
      ▼
-Test
+Apply migrations (disposable CI PostgreSQL)
+     │
+     ▼
+Test (unit + PostgreSQL integration suite)
 ```
 
 A failing required check blocks automatic merging.

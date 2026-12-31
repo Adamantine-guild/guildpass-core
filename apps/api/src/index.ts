@@ -1,8 +1,11 @@
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
+import { prisma } from "./infrastructure/database/client.js";
+import { createServices } from "./container.js";
 
 const config = loadConfig();
-const app = buildApp();
+const services = createServices(prisma);
+const app = buildApp({ services });
 
 async function shutdown(signal: string) {
   app.log.info({ signal }, "shutting down");
