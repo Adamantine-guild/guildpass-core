@@ -822,3 +822,172 @@ Authentication code should remain:
 - minimally privileged;
 - independently testable;
 - separate from GuildPass authorization logic.
+---
+
+# 42. Implemented Authentication (Phase 04)
+
+The sections above describe design intent. This section documents what is
+**actually implemented** in `apps/api` as of Phase 04.
+
+## 42.1 Standard and endpoints
+
+Wallet authentication implements **SEP-10 (Stellar Web Authentication)**.
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /auth?account=<G...\|M...>` | public | Issue a challenge transaction |
+| `POST /auth` body `{"transaction": "<base64 XDR>"}` | public | Verify countersigned challenge, return session JWT |
+| `GET /auth/me` | Bearer JWT | Return the resolved principal |
+| `GET /health`, `GET /ready` | public | Unchanged operational endpoints |
+
+Optional `GET /auth` parameters: `home_domain` (must equal the configured
+`STELLAR_HOME_DOMAIN`), `client_domain` (accepted and ignored — client-domain
+verification is not implemented). `memo` is **rejected**: memo-scoped
+sub-account separation is not supported.
+
+Challenge response: `{"transaction": "<XDR>", "network_passphrase": "<passphrase>"}`.
+Token response: `{"token", "expiresIn", "expiresAt", "wallet": {id, address, network}}`.
+
+## 42.2 Challenge lifecycle
+
+1. `GET /auth` validates the account (`G...` or `M...`), builds a
+   sequence-0 transaction signed by the server account with time bounds
+   `{min: now, max: now + AUTH_CHALLENGE_TTL_SECONDS}` (default/max 900s),
+   a ManageData op `<homeDomain> auth` → 64-byte base64 nonce (48 random
+   bytes), and a `web_auth_domain` op when configured. The challenge is
+   persisted in `AuthChallenge`.
+2. The wallet countersigns and POSTs the envelope XDR.
+3. The server parses claims, loads the challenge by nonce, verifies
+   binding (account, home domain, network), then **atomically consumes**
+   it (`UPDATE ... WHERE consumedAt IS NULL AND expiresAt > now` —
+   single-use, safe across API instances).
+4. Full structural verification: source = server account, sequence = 0,
+   time bounds valid, first op = ManageData `<homeDomain> auth` with the
+   stored nonce, all other ops = server-sourced ManageData, no
+   `client_domain`, no memo, exactly one valid server signature, and a
+   valid client signature.
+5. The wallet identity is resolved/created (`Wallet`, keyed by
+   `(address, network)`), and a JWT is issued.
+
+Challenges are never submitted to the Stellar network. Expired or
+consumed challenges cannot produce sessions; consumption happens before
+signature verification so a failed attempt still burns the challenge.
+
+## 42.3 Supported account types and limitations
+
+- **Supported:** `G...` accounts and `M...` muxed accounts. An `M...`
+  challenge resolves to the underlying base `G...` wallet identity
+  (muxed sub-account separation is a documented MVP limitation).
+- **Not supported:** contract accounts (`C...`), claimable balances,
+  pre-auth transactions, memo-scoped (`G...:memo`) identities,
+  `client_domain` operations, and transaction memos.
+- **No Horizon lookups:** account existence, on-chain signer sets and
+  threshold weights are not evaluated. Verification requires a valid
+  **master-key signature** of the base `G...` account plus the server
+  signature. Accounts whose master key has zero weight on-chain are not
+  distinguishable — acceptable for the MVP, revisit before mainnet.
+
+## 42.4 Session tokens
+
+- Format: compact JWS, **HS256** (algorithm pinned at verification —
+  algorithm-confusion attacks are rejected).
+- Claims: `iss` (AUTH_TOKEN_ISSUER), `aud` (AUTH_TOKEN_AUDIENCE), `sub`
+  (wallet `G...` address), `jti` (session id), `iat`, `exp`, and a
+  `network` claim carrying the Stellar network passphrase.
+- Lifetime: `AUTH_TOKEN_TTL_SECONDS`, default 900s, hard max 3600s.
+- Verification rejects: malformed tokens, bad signatures, expired
+  tokens, wrong issuer/audience, non-HS256 algorithms, missing required
+  claims, tokens for another network, and tokens whose wallet no longer
+  exists.
+- **No community permissions are embedded in tokens.** Authorisation is
+  resolved from current database state on every request, so role or
+  membership revocation takes effect immediately without waiting for
+  token expiry.
+- **Revocation:** no refresh tokens and no server-side session store.
+  A token is valid until `exp`; it dies early only if the Wallet row is
+  deleted. `AUTH_TOKEN_SECRET` rotation invalidates all outstanding
+  tokens.
+
+## 42.5 Authenticated request context
+
+`requireAuth` (a Fastify `preHandler`) extracts `Authorization: Bearer
+<jwt>`, verifies it via `SessionService`, resolves the `Wallet` row and
+attaches an `AuthenticatedPrincipal { walletId, accountAddress, network,
+sessionId }` to `request.auth`. Routes opt in explicitly; public
+endpoints carry no guard.
+
+## 42.6 Community authorisation
+
+`AuthorisationService.authorize(principal, communityId, permission)`
+returns an explicit `AuthorisationDecision` (deny-by-default):
+
+- Permission vocabulary (`modules/authorisation/permissions.ts`):
+  `community:read`, `community:update`, `members:read`, `members:manage`,
+  `roles:read`, `roles:manage`, `passes:read`, `passes:manage`,
+  `access:manage`, `activity:read`.
+- Permissions are **persisted data** on `RoleDefinition.permissions
+  (text[])` — role names grant nothing implicitly; unknown persisted
+  strings grant nothing.
+- A member's effective permissions are the union across their
+  `RoleAssignment → RoleDefinition` rows **within the target community**.
+  `RoleAssignment.communityId` plus compound foreign keys to
+  `Member(id, communityId)` and `RoleDefinition(id, communityId)` make
+  cross-community role assignment impossible at the database level.
+- Gates, in order: community exists → Member record exists → Membership
+  exists and `state = 'active'` → `expiresAt` not passed → permission
+  held. Deny reasons: `community_not_found`, `not_a_member`,
+  `membership_inactive`, `membership_expired`, `unknown_permission`,
+  `missing_permission`.
+
+## 42.7 Community ownership bootstrap (Phase 05 design)
+
+Community creation is not yet an endpoint. When implemented it must run
+in a **single database transaction**:
+
+1. `Community` row.
+2. `Member` row linking creator `Wallet → Community`.
+3. `Membership` row, `state='active'`, no expiry.
+4. `RoleDefinition` row(s), e.g. `owner` with the full permission set.
+5. `RoleAssignment` row with `communityId` = the new community (the
+   compound FK guarantees the role belongs to it).
+
+This guarantees no community without an administrator, no partial
+creation, and no cross-community assignments. No separate `owner` column
+is needed: the `owner` role assignment is the authoritative ownership
+record, evaluated by the same authorisation path as every other role.
+Unauthorised wallets cannot self-assign because role creation and
+assignment only happen inside this transaction, gated by
+`community:*` permissions that do not exist before the community does.
+
+## 42.8 Abuse protection
+
+`GET /auth` and `POST /auth` are rate-limited per client IP using the
+workspace `@guildpass/rate-limit` sliding-window limiter (defaults:
+10 challenges/min, 20 verifications/min). **This is process-local** — it
+does not coordinate across API instances; a shared store is required
+before multi-instance deployment. Fastify's default 1 MB body limit
+bounds request size. Tokens and signed transactions are never logged.
+
+## 42.9 Configuration and secrets
+
+See `.env.example`. The auth group is all-or-nothing: no auth variables
+→ no auth surface; any auth variable → the full set must be present and
+valid or startup fails closed. `STELLAR_AUTH_SECRET` (Stellar seed,
+signs challenges) and `AUTH_TOKEN_SECRET` (JWT HMAC key) are independent
+secrets — rotate them separately. Neither is ever logged; config errors
+never echo secret values. Testnet and mainnet identities are isolated by
+storing the network passphrase as `Wallet.network` and the `network`
+JWT claim.
+
+## 42.10 Client authentication sequence
+
+A future frontend/SDK will:
+
+1. `GET /auth?account=<G...>` → receive `{transaction, network_passphrase}`.
+2. Verify the transaction (sequence 0, server signature, `<homeDomain> auth`
+   op, `web_auth_domain` op) and countersign it with the wallet.
+3. `POST /auth {"transaction": "<signed XDR>"}` → receive `{token, ...}`.
+4. Send `Authorization: Bearer <token>` on subsequent requests;
+   `GET /auth/me` validates the session.
+
+GuildPass does not yet ship an SDK or frontend implementing this flow.

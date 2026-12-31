@@ -49,6 +49,25 @@ describe("Operational endpoints", () => {
     await app.close();
   });
 
+  it("coalesces concurrent readiness probes into a single database check", async () => {
+    let queries = 0;
+    const countingHangingDatabase: DatabaseClient = {
+      $queryRaw: () => {
+        queries += 1;
+        return new Promise<unknown>(() => {});
+      }
+    };
+    const app = buildApp({ database: countingHangingDatabase, readinessTimeoutMs: 50 });
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => app.inject({ method: "GET", url: "/ready" }))
+    );
+    for (const res of responses) {
+      assert.equal(res.statusCode, 503);
+    }
+    assert.equal(queries, 1, "concurrent probes must share one in-flight check");
+    await app.close();
+  });
+
   it("GET /ready is bounded by the configured timeout", async () => {
     const app = buildApp({ database: hangingDatabase, readinessTimeoutMs: 50 });
     const started = Date.now();

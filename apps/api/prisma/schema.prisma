@@ -25,12 +25,15 @@ model Community {
 
 model Wallet {
   id        String   @id @default(cuid())
-  address   String   @unique
+  address   String
   network   String   @default("stellar")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   members   Member[]
 
+  // Identity is network-specific: the same Stellar address may exist on
+  // testnet and public networks as distinct identities.
+  @@unique([address, network])
   @@index([address])
 }
 
@@ -46,6 +49,7 @@ model Member {
   roleAssignments RoleAssignment[]
 
   @@unique([communityId, walletId])
+  @@unique([id, communityId])
   @@index([communityId])
   @@index([walletId])
 }
@@ -68,12 +72,16 @@ model RoleDefinition {
   communityId String
   name        String
   description String?
+  // Explicit permission vocabulary granted by this role. Role names carry
+  // no implicit privileges; only listed permissions are granted.
+  permissions String[]         @default([])
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
   community   Community        @relation(fields: [communityId], references: [id], onDelete: Cascade)
   assignments RoleAssignment[]
 
   @@unique([communityId, name])
+  @@unique([id, communityId])
   @@index([communityId])
 }
 
@@ -81,12 +89,29 @@ model RoleAssignment {
   id               String         @id @default(cuid())
   memberId         String
   roleDefinitionId String
+  communityId      String
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
-  member           Member         @relation(fields: [memberId], references: [id], onDelete: Cascade)
-  roleDefinition   RoleDefinition @relation(fields: [roleDefinitionId], references: [id], onDelete: Cascade)
+  member           Member         @relation(fields: [memberId, communityId], references: [id, communityId], onDelete: Cascade)
+  roleDefinition   RoleDefinition @relation(fields: [roleDefinitionId, communityId], references: [id, communityId], onDelete: Cascade)
 
   @@unique([memberId, roleDefinitionId])
   @@index([memberId])
   @@index([roleDefinitionId])
+  @@index([communityId])
+}
+
+model AuthChallenge {
+  id             String    @id @default(cuid())
+  accountAddress String
+  homeDomain     String
+  nonce          String
+  network        String
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([accountAddress, consumedAt])
+  @@index([expiresAt])
+  @@index([nonce])
 }

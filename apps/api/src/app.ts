@@ -2,6 +2,8 @@ import Fastify from "fastify";
 import { correlationPlugin } from "./plugins/correlation.js";
 import { registerErrorHandling } from "./errors/error-handler.js";
 import { healthRoutes } from "./routes/health.js";
+import { authRoutes } from "./routes/auth.js";
+import type { RateLimiter } from "@guildpass/rate-limit";
 import { prisma } from "./infrastructure/database/client.js";
 import { createServices } from "./container.js";
 import type { AppServices } from "./container.js";
@@ -21,6 +23,14 @@ export interface BuildAppOptions {
    * alternatives or construct services directly.
    */
   services?: AppServices;
+  /**
+   * Optional process-local rate limiters for the auth endpoints
+   * (mainly for tests). Defaults are applied inside the route plugin.
+   */
+  authRateLimiters?: {
+    challenge?: RateLimiter;
+    verify?: RateLimiter;
+  };
 }
 
 export function buildApp(options: BuildAppOptions = {}) {
@@ -37,6 +47,17 @@ export function buildApp(options: BuildAppOptions = {}) {
     database,
     readinessTimeoutMs: options.readinessTimeoutMs
   });
+
+  // Authentication endpoints exist only when auth services were composed
+  // (i.e. a complete auth configuration was supplied).
+  if (services.authentication && services.sessions) {
+    app.register(authRoutes, {
+      authentication: services.authentication,
+      sessions: services.sessions,
+      challengeLimiter: options.authRateLimiters?.challenge,
+      verifyLimiter: options.authRateLimiters?.verify
+    });
+  }
 
   app.decorate("services", services);
 

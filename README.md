@@ -130,21 +130,25 @@ What exists today, verified against the repository:
   validation, a repository interface, a Prisma/PostgreSQL adapter, and a
   `CommunityService` supporting create, get-by-id, get-by-slug, bounded
   cursor pagination, and update — **not yet exposed over HTTP**;
+- SEP-10 Stellar wallet authentication (`GET/POST /auth`, `GET /auth/me`)
+  with persistent single-use challenges, JWT sessions, wallet identity
+  persistence, and community-scoped authorisation primitives — internal
+  services only; no community business endpoints yet;
 - a Prisma schema and initial migration for Community, Wallet, Member,
-  Membership, RoleDefinition and RoleAssignment. Only Community is
-  currently exercised by application code;
+  Membership, RoleDefinition, RoleAssignment and AuthChallenge;
 - PostgreSQL and Redis local infrastructure via Docker Compose
   (Redis is provisioned but not yet consumed by application code);
-- unit tests plus a real-PostgreSQL integration suite (runs in CI against
+- unit tests plus real-PostgreSQL integration suites (run in CI against
   a disposable database);
 - CI validation including Prisma client generation, schema validation,
   migrations and integration tests.
 
 What does **not** exist yet: authenticated business HTTP endpoints,
-authentication/authorisation, Members/Roles/Passes/Access services, pass
-issuance, access evaluation wiring, Redis usage, and Soroban contracts.
-Community operations are internal services only; they must not be exposed
-publicly before authentication and community-level authorisation exist.
+Members/Roles/Passes/Access services, pass issuance, access evaluation
+wiring, Redis usage, and Soroban contracts. Authentication and
+authorisation primitives exist but community operations must not be
+exposed publicly until the Phase 05 community HTTP API lands on top of
+them.
 
 Additional functionality is being added through scoped contributor issues.
 

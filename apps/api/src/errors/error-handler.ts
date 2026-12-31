@@ -39,6 +39,8 @@ function codeForStatus(statusCode: number): AppErrorCode {
       return "AUTHENTICATION_REQUIRED";
     case 403:
       return "PERMISSION_DENIED";
+    case 429:
+      return "RATE_LIMITED";
     case 404:
       return "RESOURCE_NOT_FOUND";
     case 409:

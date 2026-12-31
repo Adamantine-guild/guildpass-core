@@ -14,13 +14,17 @@ This document explains the current architectural direction, major components, sy
 >   Fastify API skeleton with `/health` (liveness) and `/ready`
 >   (readiness), the application error contract, the **Community domain**
 >   (contracts, validation, repository interface, `CommunityService`,
->   Prisma adapter — internal services only, no HTTP routes), Prisma
->   schema + initial migration, unit tests and a PostgreSQL integration
->   suite, and CI validation including migrations.
+>   Prisma adapter — internal services only, no HTTP routes), **SEP-10
+>   wallet authentication** (`GET/POST /auth`, `GET /auth/me`, JWT
+>   sessions, persistent challenges, wallet persistence) and
+>   **community-scoped authorisation** primitives (see
+>   `docs/authentication.md` §42), Prisma schema + migrations,
+>   unit tests and PostgreSQL integration suites, and CI validation
+>   including migrations.
 > - **Designed but not implemented:** HTTP routes for domain operations,
 >   remaining domain modules (members, roles, passes, access, activity),
->   authentication/authorisation, Redis usage, events, and Soroban
->   contracts under `contracts/`.
+>   community business endpoints on top of the auth layer, Redis usage,
+>   events, and Soroban contracts under `contracts/`.
 >
 > Sections describing domain behaviour (membership flows, policy
 > evaluation services, governance services, etc.) describe the target

@@ -4,7 +4,7 @@ import { prisma } from "./infrastructure/database/client.js";
 import { createServices } from "./container.js";
 
 const config = loadConfig();
-const services = createServices(prisma);
+const services = createServices(prisma, config.auth);
 const app = buildApp({ services });
 
 async function shutdown(signal: string) {
