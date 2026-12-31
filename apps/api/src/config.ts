@@ -12,7 +12,14 @@ const configSchema = z.object({
     .default(3000),
 
   DATABASE_URL: z.string().optional(),
-  DIRECT_URL: z.string().optional()
+  DIRECT_URL: z.string().optional(),
+
+  /**
+   * Reserved for future Redis-backed infrastructure (rate limiting,
+   * distributed idempotency, caching). No Redis client exists yet; this is
+   * parsed so the variable is recognised, not consumed.
+   */
+  REDIS_URL: z.string().url().optional()
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

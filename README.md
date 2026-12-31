@@ -113,61 +113,88 @@ The original implementation remains preserved in Git history and the repository'
 
 > GuildPass Core V2 is under active development.
 
-The current V2 foundation includes:
+What exists today, verified against the repository:
 
-- pnpm workspace configuration;
-- TypeScript monorepo setup;
-- shared GuildPass domain types;
-- Fastify API foundation;
-- environment configuration;
-- `/health` endpoint;
-- PostgreSQL local infrastructure;
-- Redis local infrastructure;
-- CI validation;
-- contributor automation.
+- pnpm workspace configuration and TypeScript monorepo setup;
+- `packages/shared-types` domain type contracts;
+- 30+ standalone, independently tested utility packages (rule evaluators,
+  permission engines, Stellar address/memo/network helpers, idempotency,
+  rate limiting, audit-chain primitives, governance calculation primitives,
+  etc.). These are **implemented but not yet wired into application
+  services**;
+- a Fastify API (`apps/api`) exposing only operational endpoints:
+  `GET /health` (liveness) and `GET /ready` (readiness);
+- a consistent application error contract and central Fastify error
+  handler;
+- a Prisma schema and initial migration for Community, Wallet, Member,
+  Membership, RoleDefinition and RoleAssignment — **no application code
+  queries the database yet**;
+- PostgreSQL and Redis local infrastructure via Docker Compose
+  (Redis is provisioned but not yet consumed by application code);
+- CI validation including Prisma client generation and schema validation.
+
+What does **not** exist yet: domain services, business HTTP endpoints,
+authentication/authorisation, pass issuance, access evaluation wiring,
+Redis usage, and Soroban contracts.
 
 Additional functionality is being added through scoped contributor issues.
-
-Not every feature described in this README should be assumed to be fully implemented yet.
 
 ---
 
 # Architecture
 
-GuildPass Core V2 follows a modular monorepo structure.
+GuildPass Core V2 follows a modular monorepo structure. The intended
+dependency direction for the API is:
+
+```text
+HTTP routes  →  application/domain services  →  repository interfaces
+                                                 ↓
+                                        infrastructure adapters
+                                                 ↓
+                                        PostgreSQL / Prisma
+```
+
+The HTTP layer must not implement business rules; domain services must not
+depend on Fastify request/response objects; repository interfaces must not
+expose Prisma-specific types.
+
+Actual current structure:
 
 ```text
 guildpass-core/
 │
 ├── apps/
 │   └── api/
-│       └── GuildPass HTTP API
+│       └── GuildPass HTTP API (@guildpass/api)
+│           ├── src/app.ts               # Fastify app composition + DI
+│           ├── src/index.ts             # bootstrap + graceful shutdown
+│           ├── src/config.ts            # zod-validated environment config
+│           ├── src/errors/              # AppError contract + error handler
+│           ├── src/routes/              # HTTP routes (/health, /ready)
+│           ├── src/plugins/             # Fastify plugins (correlation ID)
+│           ├── src/infrastructure/
+│           │   └── database/            # Prisma client + readiness probe
+│           ├── src/types/               # Fastify type augmentations
+│           └── prisma/                  # schema + migrations
 │
 ├── packages/
-│   ├── shared-types/
-│   │   └── Shared domain types
-│   │
-│   ├── policy-engine/
-│   │   └── Access decision logic
-│   │
-│   ├── constitutional-engine/
-│   │   └── Community constitutional rules
-│   │
-│   ├── contribution-engine/
-│   │   └── Contribution scoring
-│   │
-│   ├── governance-engine/
-│   │   └── Governance rules and calculations
-│   │
-│   └── reward-engine/
-│       └── Reward and progression logic
-│
-├── contracts/
-│   └── soroban/
-│       └── Stellar Soroban contracts
-│
-├── tests/
-│   └── integration/
+│   ├── shared-types/             # Shared domain contracts
+│   └── <utility packages>/       # Standalone, tested primitives:
+│                                 # eligibility-rules, permission-expression,
+│                                 # permission-inheritance, policy-explanation,
+│                                 # capability-token, time-window,
+│                                 # contribution-normalisation, quorum-engine,
+│                                 # voting-power-snapshot, delegation-graph,
+│                                 # audit-chain, canonical-json, cursor-codec,
+│                                 # event-deduplication, idempotency,
+│                                 # lease-manager, async-task-pool,
+│                                 # circuit-breaker, retry-policy, rate-limit,
+│                                 # nonce-manager, merkle-tree, exact-amount,
+│                                 # resource-id, payload-migrations,
+│                                 # version-constraints, webhook-verification,
+│                                 # log-redaction, priority-queue,
+│                                 # stellar-utils, stellar-asset,
+│                                 # stellar-memo, stellar-network-config
 │
 ├── docs/
 ├── logo/
@@ -179,7 +206,10 @@ guildpass-core/
 └── README.md
 ```
 
-Some modules shown above may still be introduced incrementally as their implementation issues are completed.
+Domain modules (communities, members, memberships, roles, passes, access,
+activity) will be added under `apps/api/src/modules/` as their
+implementations land, and Soroban contracts under `contracts/` when the
+blockchain work begins.
 
 ---
 
@@ -329,15 +359,22 @@ Potential outcomes include:
 
 GuildPass Core V2 is Stellar-first.
 
-The current blockchain direction uses:
+Current blockchain-related implementation consists of **validation and
+configuration utilities only**:
 
-- Stellar accounts;
-- Soroban smart contracts;
-- Rust for contract development.
+- `packages/stellar-utils` — Stellar StrKey address validation;
+- `packages/stellar-asset` — Stellar asset canonicalisation;
+- `packages/stellar-memo` — Stellar memo validation;
+- `packages/stellar-network-config` — testnet/public/custom network
+  configuration parsing.
 
-The previous EVM-oriented architecture is not the default direction for V2.
+There is **no** `@stellar/stellar-sdk` dependency, no transaction
+submission, no wallet signature verification, and **no Soroban contracts**
+in the current tree. The previous EVM-oriented architecture is not the
+default direction for V2, and EVM dependencies must not be reintroduced.
 
-Blockchain logic should remain clearly separated from the rest of the application.
+Blockchain logic should remain clearly separated from the rest of the
+application.
 
 Conceptually:
 
@@ -563,21 +600,22 @@ http://localhost:3000
 
 ---
 
-# Health Check
+# Operational Endpoints
 
-The API exposes:
+The API exposes two operational endpoints.
+
+## Liveness
 
 ```http
 GET /health
 ```
 
-Test it:
+Always returns `200` while the process is serving, even if dependencies
+are down — it performs no infrastructure checks.
 
 ```bash
 curl http://localhost:3000/health
 ```
-
-Expected response:
 
 ```json
 {
@@ -585,6 +623,70 @@ Expected response:
   "service": "guildpass-core-api"
 }
 ```
+
+## Readiness
+
+```http
+GET /ready
+```
+
+Returns `200` only when required infrastructure (currently PostgreSQL) is
+reachable within a bounded timeout; `503` otherwise. Redis is not checked —
+it is not yet an application dependency.
+
+```json
+{ "status": "ready" }
+```
+
+When infrastructure is unavailable:
+
+```json
+{
+  "error": {
+    "code": "SERVICE_UNAVAILABLE",
+    "message": "Required infrastructure is unavailable.",
+    "correlationId": "..."
+  }
+}
+```
+
+Both endpoints return an `x-correlation-id` response header. Clients may
+supply their own via the `x-correlation-id` request header; unsafe or
+overlong values are replaced with a generated UUID.
+
+---
+
+# Error Contract
+
+All API errors use a consistent JSON envelope:
+
+```json
+{
+  "error": {
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "The requested resource was not found.",
+    "correlationId": "request-correlation-id"
+  }
+}
+```
+
+`code` is a stable, machine-readable value consumed by guildpass-sdk.
+Current codes:
+
+| Code | HTTP status |
+|---|---|
+| `VALIDATION_FAILED` | 400 |
+| `AUTHENTICATION_REQUIRED` | 401 |
+| `PERMISSION_DENIED` | 403 |
+| `RESOURCE_NOT_FOUND` | 404 |
+| `CONFLICT` | 409 |
+| `SERVICE_UNAVAILABLE` | 503 |
+| `INTERNAL_ERROR` | 500 |
+
+Unexpected exceptions always return `INTERNAL_ERROR` with a generic
+message; stack traces, SQL, connection strings and secrets are never
+exposed. The contract is implemented in `apps/api/src/errors/` and is
+framework-independent at the domain layer (`AppError`).
 
 ---
 
@@ -640,17 +742,28 @@ The intended development flow is:
 ```text
 install dependencies
         ↓
+generate Prisma client      (pnpm db:generate)
+        ↓
 start PostgreSQL
         ↓
-generate Prisma client
+apply migrations             (pnpm db:migrate)
         ↓
-apply migrations
-        ↓
-typecheck
-        ↓
-build
-        ↓
-test
+typecheck / build / test
+```
+
+Prisma client generation is required before running the API or tests:
+
+```bash
+pnpm db:generate
+```
+
+Validate the schema without touching a database:
+
+```bash
+cd apps/api
+DATABASE_URL=postgresql://user:pass@localhost:5432/db \
+DIRECT_URL=postgresql://user:pass@localhost:5432/db \
+pnpm exec prisma validate
 ```
 
 Database migrations should work against a fresh database without requiring manual repair.
@@ -659,11 +772,13 @@ Database migrations should work against a fresh database without requiring manua
 
 # Redis
 
-Redis is used for infrastructure concerns such as caching.
+Redis is provisioned locally via `docker-compose.yml` and `REDIS_URL` is
+parsed by the API configuration, but **no Redis client exists yet** —
+nothing in the application connects to it.
 
-Redis must not become the authoritative source of GuildPass domain state.
-
-The database and relevant domain systems remain the source of truth.
+When introduced, Redis is intended for infrastructure concerns such as
+caching, rate limiting and distributed idempotency. It must not become the
+authoritative source of GuildPass domain state.
 
 ---
 
@@ -774,7 +889,11 @@ GuildPass Core uses GitHub Actions to validate pull requests.
 The Core pipeline performs:
 
 ```text
-Install dependencies
+Install dependencies (frozen lockfile)
+        ↓
+Generate Prisma Client
+        ↓
+Validate Prisma schema (offline, dummy URLs)
         ↓
 Typecheck
         ↓
@@ -902,6 +1021,7 @@ Before opening a PR:
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm db:generate
 pnpm typecheck
 pnpm build
 pnpm test

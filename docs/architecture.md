@@ -6,6 +6,23 @@ The architecture is intentionally modular, Stellar-first, and designed so that i
 
 This document explains the current architectural direction, major components, system boundaries, and design principles.
 
+> **Implementation status.** This document mixes implemented foundations
+> with design intent. As of the current `main` branch:
+>
+> - **Implemented:** the pnpm workspace, `packages/*` utility libraries
+>   (each independently tested, none yet composed into services), the
+>   Fastify API skeleton with `/health` (liveness) and `/ready`
+>   (readiness), the application error contract, Prisma schema + initial
+>   migration, and CI validation.
+> - **Designed but not implemented:** domain modules under
+>   `apps/api/src/modules/`, repository interfaces and adapters,
+>   authentication/authorisation, business endpoints, Redis usage, events,
+>   and Soroban contracts under `contracts/`.
+>
+> Sections describing domain behaviour (membership flows, policy
+> evaluation services, governance services, etc.) describe the target
+> architecture unless explicitly marked as implemented.
+
 ---
 
 # 1. Architectural Goals
@@ -64,40 +81,31 @@ The key architectural rule is:
 
 # 3. Repository Structure
 
-The intended V2 structure is:
+The current V2 structure is:
 
 ```text
 guildpass-core/
 │
 ├── apps/
-│   └── api/
-│       └── HTTP API and application composition
+│   └── api/                          # @guildpass/api — Fastify application
+│       └── src/
+│           ├── app.ts                # buildApp(): composition + DI
+│           ├── index.ts              # bootstrap, signals, graceful shutdown
+│           ├── config.ts             # zod-validated environment config
+│           ├── errors/               # AppError contract + error handler
+│           ├── routes/               # HTTP routes (/health, /ready)
+│           ├── plugins/              # Fastify plugins (correlation ID)
+│           ├── infrastructure/
+│           │   └── database/         # Prisma client factory + readiness
+│           └── types/                # Fastify type augmentations
 │
 ├── packages/
-│   ├── shared-types/
-│   │   └── Shared domain contracts
-│   │
-│   ├── policy-engine/
-│   │   └── Access decision logic
-│   │
-│   ├── constitutional-engine/
-│   │   └── Constitutional constraints
-│   │
-│   ├── contribution-engine/
-│   │   └── Contribution scoring and evaluation
-│   │
-│   ├── governance-engine/
-│   │   └── Governance calculations and rules
-│   │
-│   └── reward-engine/
-│       └── Reward and progression logic
-│
-├── contracts/
-│   └── soroban/
-│       └── Stellar Soroban contracts
-│
-├── tests/
-│   └── integration/
+│   ├── shared-types/                 # Shared domain contracts
+│   └── <30+ utility packages>/       # Standalone tested primitives:
+│                                     # rule evaluators, permission engines,
+│                                     # Stellar helpers, idempotency,
+│                                     # rate limiting, audit-chain,
+│                                     # governance calculation primitives
 │
 ├── docs/
 ├── docker-compose.yml
@@ -106,7 +114,17 @@ guildpass-core/
 └── package.json
 ```
 
-Some packages may be introduced incrementally as implementation work is completed.
+Planned additions as implementation proceeds:
+
+```text
+apps/api/src/modules/<domain>/        # domain services per bounded context
+apps/api/src/modules/<domain>/routes # HTTP routes per bounded context
+contracts/soroban/                    # Soroban contracts (future)
+tests/                                # cross-package integration tests (future)
+```
+
+Domain modules will be added incrementally; empty placeholder directories
+are intentionally avoided.
 
 ---
 
@@ -745,15 +763,28 @@ Public response contracts should remain intentional and stable.
 
 Errors should be structured.
 
-Prefer:
+The implemented contract (see `apps/api/src/errors/`) is:
 
-```text
-code
-message
-context
+```json
+{
+  "error": {
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "The requested resource was not found.",
+    "correlationId": "request-correlation-id"
+  }
+}
 ```
 
-over relying only on arbitrary free-form strings.
+- `AppError` is a framework-independent error carrying a stable
+  machine-readable `code` (`VALIDATION_FAILED`, `RESOURCE_NOT_FOUND`,
+  `CONFLICT`, `AUTHENTICATION_REQUIRED`, `PERMISSION_DENIED`,
+  `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`) and a public-safe `message`.
+- A central Fastify error handler maps `AppError` codes to HTTP status
+  codes, converts Fastify client errors (malformed JSON, schema
+  validation) to 4xx responses, and converts all unexpected exceptions to
+  a generic `500 INTERNAL_ERROR`.
+- Every error response includes the request `correlationId` when
+  available; stack traces, database errors and secrets are never exposed.
 
 Error responses should not leak:
 
@@ -858,7 +889,13 @@ The intended flow is:
 Pull Request
      │
      ▼
-Install
+Install (frozen lockfile)
+     │
+     ▼
+Generate Prisma Client
+     │
+     ▼
+Validate Prisma schema (offline)
      │
      ▼
 Typecheck

@@ -4,6 +4,21 @@ import { loadConfig } from "./config.js";
 const config = loadConfig();
 const app = buildApp();
 
+async function shutdown(signal: string) {
+  app.log.info({ signal }, "shutting down");
+  try {
+    // app.close() runs onClose hooks, including Prisma $disconnect.
+    await app.close();
+    process.exit(0);
+  } catch (error) {
+    app.log.error(error);
+    process.exit(1);
+  }
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
 async function start() {
   try {
     await app.listen({
