@@ -14,6 +14,11 @@ import { CommunityAccessService } from "./modules/communities/community-access.s
 import { PrismaCommunityBootstrapRepository } from "./infrastructure/database/community-bootstrap.repository.js";
 import { PrismaAccessibleCommunityRepository } from "./infrastructure/database/community-access.repository.js";
 import { PrismaCommunityUnitOfWork } from "./infrastructure/database/community-unit-of-work.js";
+import { MemberService } from "./modules/administration/member.service.js";
+import { RoleService } from "./modules/administration/role.service.js";
+import { PrismaMemberRepository } from "./infrastructure/database/member.repository.js";
+import { PrismaRoleRepository } from "./infrastructure/database/role.repository.js";
+import { PrismaAdministrationUnitOfWork } from "./infrastructure/database/administration-unit-of-work.js";
 
 /**
  * Application service composition root.
@@ -37,6 +42,8 @@ export interface AppServices {
   authorisation?: AuthorisationService;
   communityCreation?: CommunityCreationService;
   communityAccess?: CommunityAccessService;
+  members?: MemberService;
+  roles?: RoleService;
 }
 
 export function createServices(
@@ -66,6 +73,21 @@ export function createServices(
       community,
       new PrismaAccessibleCommunityRepository(prisma),
       new PrismaCommunityUnitOfWork(prisma)
+    ),
+    // Community administration: member onboarding/membership lifecycle
+    // and role/assignment management. Shares the authorisation service
+    // and runs mutations in Serializable administration transactions.
+    members: new MemberService(
+      new PrismaMemberRepository(prisma),
+      wallets,
+      new PrismaAdministrationUnitOfWork(prisma),
+      authorisation
+    ),
+    roles: new RoleService(
+      new PrismaRoleRepository(prisma),
+      new PrismaMemberRepository(prisma),
+      new PrismaAdministrationUnitOfWork(prisma),
+      authorisation
     )
   };
 

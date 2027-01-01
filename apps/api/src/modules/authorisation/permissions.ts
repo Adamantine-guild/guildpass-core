@@ -36,6 +36,25 @@ export const COMMUNITY_OWNER_ROLE_NAME = "owner";
 export const COMMUNITY_OWNER_PERMISSIONS: readonly CommunityPermission[] =
   COMMUNITY_PERMISSIONS;
 
+/**
+ * Permissions that make a member an "effective administrator" for the
+ * last-administrator invariant: the authority needed to see the
+ * Community and fully recover member/role administration.
+ *
+ * `community:update` is deliberately NOT required — metadata updates
+ * are not needed to recover administrative control (the Community
+ * owner retains it anyway). Effective authority is the UNION of
+ * permissions across all of the member's role assignments, matching
+ * `AuthorisationService` semantics.
+ */
+export const EFFECTIVE_ADMIN_PERMISSIONS: readonly CommunityPermission[] = [
+  "community:read",
+  "members:read",
+  "members:manage",
+  "roles:read",
+  "roles:manage"
+];
+
 const PERMISSION_SET: ReadonlySet<string> = new Set(COMMUNITY_PERMISSIONS);
 
 export function isCommunityPermission(value: unknown): value is CommunityPermission {

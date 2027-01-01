@@ -21,10 +21,10 @@ This document explains the current architectural direction, major components, sy
 >   `docs/authentication.md` §42), Prisma schema + migrations,
 >   unit tests and PostgreSQL integration suites, and CI validation
 >   including migrations.
-> - **Designed but not implemented:** HTTP routes for domain operations,
->   remaining domain modules (members, roles, passes, access, activity),
->   community business endpoints on top of the auth layer, Redis usage,
->   events, and Soroban contracts under `contracts/`.
+> - **Designed but not implemented:** remaining domain modules (passes,
+>   access, activity), pass issuance and access evaluation endpoints,
+>   ownership transfer, community deletion, public self-registration,
+>   Redis usage, events, and Soroban contracts under `contracts/`.
 >
 > Sections describing domain behaviour (membership flows, policy
 > evaluation services, governance services, etc.) describe the target
@@ -775,7 +775,7 @@ The API should not expose raw Prisma objects directly.
 
 Public response contracts should remain intentional and stable.
 
-## Implemented surface (Phase 04/05)
+## Implemented surface (Phase 04/05/06)
 
 - `GET /health`, `GET /ready` — unauthenticated operational endpoints.
 - `GET /auth`, `POST /auth`, `GET /auth/me` — SEP-10 wallet
@@ -785,13 +785,41 @@ Public response contracts should remain intentional and stable.
   bootstrap), authorised keyset-paginated list, get and update, all
   bearer-authenticated with database-backed permission enforcement and
   404 resource concealment (see `docs/community-api.md`).
+- `/v1/communities/{id}/members` and `/members/{mid}/membership` —
+  administrator-controlled onboarding (canonical Stellar address →
+  Wallet find-or-create → Member + active Membership), member
+  list/get, and the membership lifecycle FSM
+  (`active`/`suspended`/`revoked` + orthogonal `expiresAt`).
+- `/v1/communities/{id}/roles` and `/members/{mid}/roles[/{rid}]` —
+  RoleDefinition CRUD and RoleAssignment management. Role names are
+  labels only; permissions come exclusively from persisted
+  `RoleDefinition.permissions` within the community vocabulary.
+
+Administration-specific rules (Phase 06):
+
+- **No escalation**: `roles:manage` holders may only create/update/
+  assign permission sets that are a subset of their own currently
+  granted permissions — enforced inside the mutation transaction.
+- **Last-effective-administrator invariant**: an effective admin is an
+  active, unexpired member whose union of role permissions covers
+  `community:read`, `members:read`, `members:manage`, `roles:read`,
+  `roles:manage`. Every mutation that could drop the count to zero
+  (membership suspension/revocation/expiry, assignment removal, role
+  deletion, permission stripping) is rejected inside ONE Serializable
+  transaction that first takes `SELECT ... FOR UPDATE` on the
+  Community row — concurrent admin removals cannot both commit.
+- All administration mutations share `PrismaAdministrationUnitOfWork`
+  (Serializable, ≤3 retries on P2034); reads authorise against current
+  persisted state with no caching.
 
 Conventions established for reuse by later modules: `/v1` namespace,
 strict request schemas (no unknown fields, no type coercion), ISO 8601
 dates, `{items, nextCursor}` keyset pagination, the standard error
-envelope, and a generated OpenAPI contract at `GET /openapi.json`.
-Routes validate transport input only — they never run Prisma queries,
-permission logic or transaction orchestration themselves.
+envelope, credential-redacted structured logging
+(`src/logging/redact.ts` + pino redact paths/serialisers), and a
+generated OpenAPI contract at `GET /openapi.json`. Routes validate
+transport input only — they never run Prisma queries, permission logic
+or transaction orchestration themselves.
 
 ---
 

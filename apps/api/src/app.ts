@@ -1,10 +1,17 @@
 import Fastify from "fastify";
 import swagger from "@fastify/swagger";
+import {
+  PINO_REDACT_PATHS,
+  REDACTED,
+  redactLogObject,
+  serializeErrorForLog
+} from "./logging/redact.js";
 import { correlationPlugin } from "./plugins/correlation.js";
 import { registerErrorHandling } from "./errors/error-handler.js";
 import { healthRoutes } from "./routes/health.js";
 import { authRoutes } from "./routes/auth.js";
 import { communityRoutes } from "./routes/communities.js";
+import { communityAdminRoutes } from "./routes/community-admin.js";
 import type { RateLimiter } from "@guildpass/rate-limit";
 import { prisma } from "./infrastructure/database/client.js";
 import { createServices } from "./container.js";
@@ -35,11 +42,26 @@ export interface BuildAppOptions {
   };
   /** Optional process-local limiter for POST /v1/communities (tests). */
   communityCreateLimiter?: RateLimiter;
+  /**
+   * Optional pino destination stream (mainly for tests asserting on
+   * emitted log records).
+   */
+  logStream?: { write(chunk: string): void };
 }
 
 export function buildApp(options: BuildAppOptions = {}) {
   const app = Fastify({
-    logger: true,
+    // Structured logging with credential redaction: pino drops
+    // sensitive header/field values outright, and every log object is
+    // deep-sanitised so secrets embedded in error messages or stacks
+    // can never reach the log stream.
+    logger: {
+      level: process.env.LOG_LEVEL ?? "info",
+      redact: { paths: [...PINO_REDACT_PATHS], censor: REDACTED },
+      formatters: { log: redactLogObject },
+      serializers: { err: serializeErrorForLog },
+      ...(options.logStream ? { stream: options.logStream } : {})
+    },
     ajv: {
       customOptions: {
         // Deterministic validation: no silent scalar coercion and no
@@ -107,6 +129,16 @@ export function buildApp(options: BuildAppOptions = {}) {
       access: services.communityAccess,
       sessions: services.sessions,
       createLimiter: options.communityCreateLimiter
+    });
+  }
+
+  // Community administration API (members, memberships, roles,
+  // assignments): same auth + service composition requirement.
+  if (services.sessions && services.members && services.roles) {
+    app.register(communityAdminRoutes, {
+      members: services.members,
+      roles: services.roles,
+      sessions: services.sessions
     });
   }
 

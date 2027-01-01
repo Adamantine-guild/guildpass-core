@@ -20,7 +20,7 @@ export function applyTestMigrations(): void {
     throw new Error("DATABASE_URL_TEST is required to apply test migrations.");
   }
 
-  const maxAttempts = 5;
+  const maxAttempts = 10;
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -42,8 +42,10 @@ export function applyTestMigrations(): void {
       lastError = error;
       if (attempt < maxAttempts) {
         // Advisory-lock contention resolves once the sibling suite's
-        // migrate deploy finishes; wait and retry.
-        execFileSync("sleep", ["3"]);
+        // migrate deploy finishes; wait and retry. Backoff grows so a
+        // deeply queued remote database (e.g. Neon under parallel
+        // suite load) is tolerated.
+        execFileSync("sleep", [String(Math.min(3 * attempt, 15))]);
       }
     }
   }

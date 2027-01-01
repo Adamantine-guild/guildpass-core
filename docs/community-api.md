@@ -1,13 +1,13 @@
 # GuildPass Core — Community HTTP API (v1)
 
 This document is the human-readable contract for the versioned Community
-HTTP API implemented in Phase 05. The machine-readable contract is served
-by the API itself at `GET /openapi.json` (OpenAPI 3.x, generated from the
-actual registered Fastify route schemas — there is no interactive docs
-UI).
+HTTP API implemented in Phases 05–06. The machine-readable contract is
+served by the API itself at `GET /openapi.json` (OpenAPI 3.x, generated
+from the actual registered Fastify route schemas — there is no
+interactive docs UI).
 
-> Status: implemented on `feat/core-community-api`. Not merged to `main`.
-> This API is **not mainnet-ready or production-ready**; see
+> Status: implemented on `feat/core-memberships-roles`. Not merged to
+> `main`. This API is **not mainnet-ready or production-ready**; see
 > `docs/authentication.md` for the restricted Stellar auth limitations.
 
 ## Conventions
@@ -157,7 +157,7 @@ Errors: `400`, `401`, `404`, `409 CONFLICT`, `500`.
 
 ---
 
-## Ownership invariants (Phase 05)
+## Ownership invariants (Phase 05, extended in Phase 06)
 
 - Every publicly created Community has exactly one initial
   administrator: the authenticated creator.
@@ -168,10 +168,175 @@ Errors: `400`, `401`, `404`, `409 CONFLICT`, `500`.
 - Administrative permissions are the explicit MVP vocabulary persisted
   on the `owner` RoleDefinition — no wildcards, no role-name matching.
 - Ownership cannot be changed through Community metadata updates.
-- **Not yet enforced** (requires future phases): preventing removal of
-  the final administrator, ownership transfer, role management,
-  community deletion. Future member/role endpoints must preserve these
-  invariants.
+- **Phase 06 additions**: the last-effective-administrator invariant is
+  now enforced (see below); member onboarding, membership lifecycle,
+  role management and role assignment endpoints exist. Still not
+  implemented: ownership transfer, community deletion, public
+  self-registration, invitation flows.
+
+---
+
+# Community administration API (Phase 06)
+
+All administration endpoints live under
+`/v1/communities/{communityId}/...`, require a bearer session, and are
+covered by the same concealment policy: any authorisation denial —
+including "not a member", "missing permission" or "community does not
+exist" — returns `404 RESOURCE_NOT_FOUND`.
+
+## Membership lifecycle
+
+Persisted states: `active`, `suspended`, `revoked`. `expiresAt` is an
+orthogonal instant, NOT a state: an `active` membership whose
+`expiresAt` is in the past grants nothing (enforced by
+`AuthorisationService` on every check).
+
+Allowed transitions (authoritative FSM in
+`modules/administration/lifecycle.ts`):
+
+| From | To |
+|---|---|
+| *(create)* | `active` |
+| `active` | `suspended`, `revoked` |
+| `suspended` | `active`, `revoked` |
+| `revoked` | `active` (reactivation — revocation is not an identity ban) |
+
+Unknown states and unsupported transitions are rejected
+(`400`/`409`). A Member without a Membership record has **no**
+membership — never treated as active.
+
+## Onboarding model
+
+`POST .../members` is administrator-controlled: an authenticated admin
+supplies a canonical Stellar `G...` address (`M...` muxed addresses are
+rejected). The Wallet row is find-or-created on the **caller's**
+network — a Wallet record is an identity row only and is never proof of
+authentication. The wallet owner gains no privileges until they
+authenticate AND hold an authorised role assignment. There is no public
+join, invitation token, or self-registration.
+
+Optional `roleIds` (max 20, no duplicates) assign same-community roles
+at onboarding — a privilege-granting operation requiring `roles:manage`
+plus the no-escalation rule below. Duplicate `(community, wallet)`
+onboarding returns `409 CONFLICT`.
+
+## Endpoints
+
+### Members
+
+| Method & path | Permission | Notes |
+|---|---|---|
+| `GET /v1/communities/{cid}/members` | `members:read` | keyset-paginated `MemberPage` |
+| `POST /v1/communities/{cid}/members` | `members:manage` (+`roles:manage` w/ roleIds) | `201` MemberView |
+| `GET /v1/communities/{cid}/members/{mid}` | `members:read` | MemberView or 404 |
+| `PATCH /v1/communities/{cid}/members/{mid}/membership` | `members:manage` | `{state?, expiresAt?}` → Membership |
+
+MemberView: `{id, communityId, walletId, createdAt, updatedAt, wallet:
+{id,address,network}, membership: Membership|null, roles: [{id,name}]}`.
+Role entries are labels only — permissions come from RoleDefinitions.
+
+### Roles
+
+| Method & path | Permission | Notes |
+|---|---|---|
+| `GET /v1/communities/{cid}/roles` | `roles:read` | keyset-paginated RolePage |
+| `POST /v1/communities/{cid}/roles` | `roles:manage` | `201` RoleDefinition |
+| `GET /v1/communities/{cid}/roles/{rid}` | `roles:read` | RoleDefinition or 404 |
+| `PATCH /v1/communities/{cid}/roles/{rid}` | `roles:manage` | `{name?, description?, permissions?}` |
+| `DELETE /v1/communities/{cid}/roles/{rid}` | `roles:manage` | `204`; assignments cascade |
+
+Role name: `^[a-z0-9]+(-[a-z0-9]+)*$`, 1–50 chars, unique per community.
+Description: ≤500 chars or null. `permissions`: non-empty array drawn
+exclusively from the community vocabulary; duplicates and unknown
+strings are rejected.
+
+### Role assignments
+
+| Method & path | Permission | Notes |
+|---|---|---|
+| `POST /v1/communities/{cid}/members/{mid}/roles` | `roles:manage` | body `{roleId}` → `201` RoleAssignment |
+| `DELETE /v1/communities/{cid}/members/{mid}/roles/{rid}` | `roles:manage` | `204` |
+
+## Privilege-granting policy (no escalation)
+
+An actor holding `roles:manage` may only grant authority they already
+possess:
+
+- Creating or updating a role: the new `permissions` set must be a
+  **subset of the actor's own currently granted permissions**.
+- Assigning a role (including at onboarding): the role's permission set
+  must be a subset of the actor's own permissions.
+- Violations return `403 PERMISSION_DENIED`.
+
+Consequences: a limited role-manager cannot mint or assign a role
+carrying permissions they lack (e.g. `passes:manage`,
+`access:manage`), cannot self-elevate, and cannot launder authority
+through a confederate's assignment. Role **names** grant nothing.
+
+## Last-effective-administrator invariant
+
+An *effective administrator* is a Member whose Membership is `active`
+and unexpired at check time AND whose **union** of assigned
+RoleDefinition permissions covers `EFFECTIVE_ADMIN_PERMISSIONS`:
+
+```
+community:read, members:read, members:manage, roles:read, roles:manage
+```
+
+(`community:update` is deliberately not required — metadata updates are
+not needed to recover administrative control.) The role name `owner`
+is irrelevant; any role combination qualifying counts.
+
+Every operation that could eliminate the final effective administrator
+is rejected with `409 CONFLICT` and rolled back:
+
+- suspending / revoking / expiring an administrator's Membership;
+- removing an administrator's qualifying RoleAssignment;
+- deleting a qualifying RoleDefinition (assignments cascade, but the
+  guard runs first);
+- rewriting a role's permissions so it no longer qualifies.
+
+**Concurrency**: all guarded mutations run inside ONE `SERIALIZABLE`
+PostgreSQL transaction (`PrismaAdministrationUnitOfWork`, ≤3 retries on
+P2034). Before mutating, the transaction takes `SELECT ... FOR UPDATE`
+on the Community row, counts effective administrators, performs the
+write, recounts, and aborts iff the count transitions ≥1 → 0. Two admins
+cannot simultaneously strip each other's final authority — their
+transactions serialise on the community lock. Verified by adversarial
+concurrency tests against real PostgreSQL.
+
+**Legacy violations**: if data already has zero effective admins, the
+guard does not fire (before = 0) — operations proceed but cannot make
+things worse silently, and no administrator is fabricated. Recovery
+requires an authorised operator flow (documented limitation).
+
+## Transaction boundaries
+
+- Onboarding: wallet ensure (outside tx) → ONE Serializable tx covering
+  authorisation, optional role checks, Member+Membership insert and
+  role assignments. Any failure rolls back everything.
+- Membership updates and all role mutations: ONE Serializable tx each
+  covering authorisation, the write and (where relevant) the
+  last-admin guard.
+- Reads (`list`, `getById`) authorise against current persisted state
+  outside a transaction — a just-committed revocation is visible on the
+  very next request.
+
+## Pagination
+
+Members and roles share the community cursor convention: opaque
+keyset cursor over `(createdAt, id)`, default limit 20, max 100,
+`nextCursor: null` on the last page. Ordering is deterministic; inserts
+and membership/role changes never reshuffle pages.
+
+## Error codes (additions)
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `PERMISSION_DENIED` | 403 | Privilege-escalation attempt (grant/assign beyond actor authority) |
+| `CONFLICT` | 409 | Duplicate member/role/assignment, illegal transition, last-admin violation |
+
+All other Phase 05 codes apply unchanged.
 
 ## Error codes
 

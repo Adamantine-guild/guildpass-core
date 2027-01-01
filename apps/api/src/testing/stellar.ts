@@ -31,6 +31,8 @@ export const TEST_E2E_KEYPAIR_A = Keypair.fromSecret(
 export const TEST_E2E_KEYPAIR_B = Keypair.fromSecret(
   "SD6MICFNSFMPLHHSA7BON42GOFVNSECD3KOQ7URTCBLI32WKMNR2LMP6"
 );
+// Random per process: only the public address is needed for cleanup.
+export const TEST_E2E_KEYPAIR_C = Keypair.random();
 
 export const TEST_HOME_DOMAIN = "auth.test.guildpass";
 export const TEST_WEB_AUTH_DOMAIN = "auth.test.guildpass";
