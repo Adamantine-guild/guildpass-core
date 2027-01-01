@@ -1,8 +1,10 @@
 import Fastify from "fastify";
+import swagger from "@fastify/swagger";
 import { correlationPlugin } from "./plugins/correlation.js";
 import { registerErrorHandling } from "./errors/error-handler.js";
 import { healthRoutes } from "./routes/health.js";
 import { authRoutes } from "./routes/auth.js";
+import { communityRoutes } from "./routes/communities.js";
 import type { RateLimiter } from "@guildpass/rate-limit";
 import { prisma } from "./infrastructure/database/client.js";
 import { createServices } from "./container.js";
@@ -31,11 +33,22 @@ export interface BuildAppOptions {
     challenge?: RateLimiter;
     verify?: RateLimiter;
   };
+  /** Optional process-local limiter for POST /v1/communities (tests). */
+  communityCreateLimiter?: RateLimiter;
 }
 
 export function buildApp(options: BuildAppOptions = {}) {
   const app = Fastify({
-    logger: true
+    logger: true,
+    ajv: {
+      customOptions: {
+        // Deterministic validation: no silent scalar coercion and no
+        // silent removal of undeclared properties. Security-relevant
+        // unknown fields must produce a 400, never be stripped.
+        coerceTypes: false,
+        removeAdditional: false
+      }
+    }
   });
 
   const database = options.database ?? prisma;
@@ -43,6 +56,28 @@ export function buildApp(options: BuildAppOptions = {}) {
 
   registerErrorHandling(app);
   app.register(correlationPlugin);
+
+  // Machine-readable OpenAPI contract, generated from the actual
+  // registered route schemas (no interactive docs UI is exposed).
+  app.register(swagger, {
+    openapi: {
+      info: {
+        title: "GuildPass Core API",
+        description:
+          "GuildPass Core V2 HTTP API. All /v1 business endpoints require a SEP-10 wallet bearer token; infrastructure endpoints (/health, /ready) are unauthenticated.",
+        version: "1.0.0"
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: "http",
+            scheme: "bearer",
+            bearerFormat: "JWT"
+          }
+        }
+      }
+    }
+  });
   app.register(healthRoutes, {
     database,
     readinessTimeoutMs: options.readinessTimeoutMs
@@ -58,6 +93,26 @@ export function buildApp(options: BuildAppOptions = {}) {
       verifyLimiter: options.authRateLimiters?.verify
     });
   }
+
+  // Versioned Community API: requires session auth (services.sessions)
+  // plus the composed community workflows. Without auth configuration
+  // the routes are not registered at all.
+  if (
+    services.sessions &&
+    services.communityCreation &&
+    services.communityAccess
+  ) {
+    app.register(communityRoutes, {
+      creation: services.communityCreation,
+      access: services.communityAccess,
+      sessions: services.sessions,
+      createLimiter: options.communityCreateLimiter
+    });
+  }
+
+  // Static OpenAPI document derived from the registered route schemas.
+  // Unauthenticated JSON only — no interactive documentation UI.
+  app.get("/openapi.json", async () => app.swagger());
 
   app.decorate("services", services);
 

@@ -90,7 +90,11 @@ describeDb("Auth & authorisation — PostgreSQL integration", () => {
     });
     await prisma.community.deleteMany({ where: { id: { in: createdCommunityIds } } });
     await prisma.wallet.deleteMany({ where: { id: { in: createdWalletIds } } });
-    await prisma.authChallenge.deleteMany({ where: { network: NETWORK } });
+    // Scope to this suite's account: parallel suites share the test
+    // database and may hold live challenges for other accounts.
+    await prisma.authChallenge.deleteMany({
+      where: { accountAddress: walletAddress }
+    });
     await prisma.$disconnect();
   });
 

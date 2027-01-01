@@ -249,12 +249,19 @@ describe("CommunityService — listing", () => {
 
   it("rejects invalid pagination inputs", async () => {
     const { service } = buildService();
-    for (const limit of [0, -1, 1.5, 101, "20", null]) {
+    for (const limit of [0, -1, 1.5, 101, "abc", "1.5", "", null]) {
       await expectAppError(service.list({ limit: limit as never }), "VALIDATION_FAILED");
     }
     await expectAppError(service.list("nope"), "VALIDATION_FAILED");
     await expectAppError(service.list({ cursor: 42 }), "VALIDATION_FAILED");
     await expectAppError(service.list({ cursor: "!!!not-a-cursor!!!" }), "VALIDATION_FAILED");
+  });
+
+  it("accepts decimal-string limits (HTTP query parameters arrive as strings)", async () => {
+    const { service } = buildService();
+    await service.create({ name: "A", slug: "str-limit-a" });
+    const page = await service.list({ limit: "1" });
+    assert.equal(page.items.length, 1);
   });
 
   it("paginates deterministically without duplicates or omissions", async () => {

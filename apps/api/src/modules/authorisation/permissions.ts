@@ -20,6 +20,22 @@ export const COMMUNITY_PERMISSIONS = [
 
 export type CommunityPermission = (typeof COMMUNITY_PERMISSIONS)[number];
 
+/**
+ * Name of the initial administrator RoleDefinition created atomically
+ * with every publicly created Community. The name is a label only — it
+ * grants nothing by itself; privileges come exclusively from the
+ * explicitly persisted `permissions` list.
+ */
+export const COMMUNITY_OWNER_ROLE_NAME = "owner";
+
+/**
+ * Permissions granted to the initial community owner: the complete MVP
+ * permission vocabulary, persisted explicitly (never via wildcards or
+ * name-based inference).
+ */
+export const COMMUNITY_OWNER_PERMISSIONS: readonly CommunityPermission[] =
+  COMMUNITY_PERMISSIONS;
+
 const PERMISSION_SET: ReadonlySet<string> = new Set(COMMUNITY_PERMISSIONS);
 
 export function isCommunityPermission(value: unknown): value is CommunityPermission {

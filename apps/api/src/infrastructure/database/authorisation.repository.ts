@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, Prisma } from "@prisma/client";
 import type {
   AuthorisationRepository,
   CommunityAccessContext
@@ -14,7 +14,9 @@ import type {
  * both Member and RoleDefinition within the same communityId.
  */
 export class PrismaAuthorisationRepository implements AuthorisationRepository {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient | Prisma.TransactionClient
+  ) {}
 
   async getAccessContext(
     communityId: string,

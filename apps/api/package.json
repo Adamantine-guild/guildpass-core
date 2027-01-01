@@ -14,6 +14,7 @@
     "prisma:studio": "prisma studio"
   },
   "dependencies": {
+    "@fastify/swagger": "8.15.0",
     "@guildpass/rate-limit": "workspace:*",
     "@guildpass/shared-types": "workspace:*",
     "@guildpass/stellar-network-config": "workspace:*",
