@@ -24,6 +24,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    services:
+      # Disposable PostgreSQL for migration + repository integration tests.
+      # Credentials are CI-only throwaway values, never real secrets.
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: guildpass_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d guildpass_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      # Points at the disposable service DB. The integration suite refuses
+      # to run against databases whose name does not contain "test".
+      DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/guildpass_test
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,11 +65,39 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Prisma Client must be generated before typecheck/build/test so the
+      # API's database imports resolve on a fresh checkout. The @prisma/client
+      # postinstall cannot locate apps/api/prisma/schema.prisma from the
+      # workspace root, so generation is an explicit step.
+      - name: Generate Prisma Client
+        run: pnpm db:generate
+
+      # Schema validation is offline-only; dummy URLs satisfy env() lookups
+      # without contacting any database.
+      - name: Validate Prisma schema
+        run: pnpm --filter @guildpass/api exec prisma validate
+        env:
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/guildpass_ci
+          DIRECT_URL: postgresql://ci:ci@localhost:5432/guildpass_ci
+
+      # Build runs before typecheck because @guildpass/shared-types resolves
+      # its types from dist/; workspace dependencies must be compiled before
+      # dependent packages can be typechecked on a fresh checkout.
+      - name: Build
+        run: pnpm build
+
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Build
-        run: pnpm build
+      # Apply existing migrations to the isolated CI database. The
+      # integration suite also self-applies via `migrate deploy`
+      # (idempotent); this step makes migration application an explicit,
+      # separately reported CI check.
+      - name: Apply database migrations (CI database)
+        run: pnpm --filter @guildpass/api exec prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/guildpass_test
+          DIRECT_URL: postgresql://postgres:postgres@localhost:5432/guildpass_test
 
       - name: Test
         run: pnpm test

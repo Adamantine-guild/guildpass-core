@@ -6,6 +6,30 @@ The architecture is intentionally modular, Stellar-first, and designed so that i
 
 This document explains the current architectural direction, major components, system boundaries, and design principles.
 
+> **Implementation status.** This document mixes implemented foundations
+> with design intent. As of the current `main` branch:
+>
+> - **Implemented:** the pnpm workspace, `packages/*` utility libraries
+>   (each independently tested, none yet composed into services), the
+>   Fastify API skeleton with `/health` (liveness) and `/ready`
+>   (readiness), the application error contract, the **Community domain**
+>   (contracts, validation, repository interface, `CommunityService`,
+>   Prisma adapter — internal services only, no HTTP routes), **SEP-10
+>   wallet authentication** (`GET/POST /auth`, `GET /auth/me`, JWT
+>   sessions, persistent challenges, wallet persistence) and
+>   **community-scoped authorisation** primitives (see
+>   `docs/authentication.md` §42), Prisma schema + migrations,
+>   unit tests and PostgreSQL integration suites, and CI validation
+>   including migrations.
+> - **Designed but not implemented:** HTTP routes for domain operations,
+>   remaining domain modules (members, roles, passes, access, activity),
+>   community business endpoints on top of the auth layer, Redis usage,
+>   events, and Soroban contracts under `contracts/`.
+>
+> Sections describing domain behaviour (membership flows, policy
+> evaluation services, governance services, etc.) describe the target
+> architecture unless explicitly marked as implemented.
+
 ---
 
 # 1. Architectural Goals
@@ -64,40 +88,36 @@ The key architectural rule is:
 
 # 3. Repository Structure
 
-The intended V2 structure is:
+The current V2 structure is:
 
 ```text
 guildpass-core/
 │
 ├── apps/
-│   └── api/
-│       └── HTTP API and application composition
+│   └── api/                          # @guildpass/api — Fastify application
+│       └── src/
+│           ├── app.ts                # buildApp(): composition + DI
+│           ├── index.ts              # bootstrap, signals, graceful shutdown
+│           ├── config.ts             # zod-validated environment config
+│           ├── errors/               # AppError contract + error handler
+│           ├── routes/               # HTTP routes (/health, /ready)
+│           ├── plugins/              # Fastify plugins (correlation ID)
+│           ├── modules/
+│           │   └── communities/      # Community domain (implemented):
+│           │                         # types, validation, pagination,
+│           │                         # repository interface, service
+│           ├── infrastructure/
+│           │   └── database/         # Prisma client, readiness, adapters
+│           ├── container.ts          # service composition root
+│           └── types/                # Fastify type augmentations
 │
 ├── packages/
-│   ├── shared-types/
-│   │   └── Shared domain contracts
-│   │
-│   ├── policy-engine/
-│   │   └── Access decision logic
-│   │
-│   ├── constitutional-engine/
-│   │   └── Constitutional constraints
-│   │
-│   ├── contribution-engine/
-│   │   └── Contribution scoring and evaluation
-│   │
-│   ├── governance-engine/
-│   │   └── Governance calculations and rules
-│   │
-│   └── reward-engine/
-│       └── Reward and progression logic
-│
-├── contracts/
-│   └── soroban/
-│       └── Stellar Soroban contracts
-│
-├── tests/
-│   └── integration/
+│   ├── shared-types/                 # Shared domain contracts
+│   └── <30+ utility packages>/       # Standalone tested primitives:
+│                                     # rule evaluators, permission engines,
+│                                     # Stellar helpers, idempotency,
+│                                     # rate limiting, audit-chain,
+│                                     # governance calculation primitives
 │
 ├── docs/
 ├── docker-compose.yml
@@ -106,7 +126,23 @@ guildpass-core/
 └── package.json
 ```
 
-Some packages may be introduced incrementally as implementation work is completed.
+Implemented so far: `apps/api/src/modules/communities/` — the first
+domain module, following the boundary pattern above (domain contracts +
+service depend on a repository interface; the Prisma adapter lives in
+`infrastructure/database/`). Community operations are internal services
+only — no HTTP routes exist for them yet.
+
+Planned additions as implementation proceeds:
+
+```text
+apps/api/src/modules/<domain>/        # further domain services
+apps/api/src/modules/<domain>/routes # HTTP routes per bounded context
+contracts/soroban/                    # Soroban contracts (future)
+tests/                                # cross-package integration tests (future)
+```
+
+Domain modules will be added incrementally; empty placeholder directories
+are intentionally avoided.
 
 ---
 
@@ -745,15 +781,28 @@ Public response contracts should remain intentional and stable.
 
 Errors should be structured.
 
-Prefer:
+The implemented contract (see `apps/api/src/errors/`) is:
 
-```text
-code
-message
-context
+```json
+{
+  "error": {
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "The requested resource was not found.",
+    "correlationId": "request-correlation-id"
+  }
+}
 ```
 
-over relying only on arbitrary free-form strings.
+- `AppError` is a framework-independent error carrying a stable
+  machine-readable `code` (`VALIDATION_FAILED`, `RESOURCE_NOT_FOUND`,
+  `CONFLICT`, `AUTHENTICATION_REQUIRED`, `PERMISSION_DENIED`,
+  `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`) and a public-safe `message`.
+- A central Fastify error handler maps `AppError` codes to HTTP status
+  codes, converts Fastify client errors (malformed JSON, schema
+  validation) to 4xx responses, and converts all unexpected exceptions to
+  a generic `500 INTERNAL_ERROR`.
+- Every error response includes the request `correlationId` when
+  available; stack traces, database errors and secrets are never exposed.
 
 Error responses should not leak:
 
@@ -858,7 +907,13 @@ The intended flow is:
 Pull Request
      │
      ▼
-Install
+Install (frozen lockfile)
+     │
+     ▼
+Generate Prisma Client
+     │
+     ▼
+Validate Prisma schema (offline)
      │
      ▼
 Typecheck
@@ -867,7 +922,10 @@ Typecheck
 Build
      │
      ▼
-Test
+Apply migrations (disposable CI PostgreSQL)
+     │
+     ▼
+Test (unit + PostgreSQL integration suite)
 ```
 
 A failing required check blocks automatic merging.

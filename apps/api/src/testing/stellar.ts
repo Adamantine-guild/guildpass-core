@@ -1,0 +1,57 @@
+import {
+  Keypair,
+  Networks,
+  TransactionBuilder
+} from "@stellar/stellar-sdk";
+import type { AuthConfig } from "../config.js";
+
+/**
+ * Deterministic test fixtures for SEP-10 auth. These keys are throwaway
+ * test credentials — never use them outside tests.
+ */
+export const TEST_SERVER_KEYPAIR = Keypair.fromSecret(
+  "SAHUGYXZD6ZAJJJ3GPZGGL2SL4MSGEXRXKI6LHWXZY4B4XHDR77K4JES"
+);
+export const TEST_CLIENT_KEYPAIR = Keypair.fromSecret(
+  "SAAYNDYN3CDJDC3JZ4ESLJFXJ45QEUPR34S665YSZAU37ZMM6LIGNWOM"
+);
+export const TEST_OTHER_KEYPAIR = Keypair.fromSecret(
+  "SDXPMVPFHUHNRDSINITDPZYYPBREWK5IE4EUZSMJHVZY5MQXLXVACVAL"
+);
+
+export const TEST_HOME_DOMAIN = "auth.test.guildpass";
+export const TEST_WEB_AUTH_DOMAIN = "auth.test.guildpass";
+
+export function testAuthConfig(overrides: Partial<AuthConfig> = {}): AuthConfig {
+  return {
+    network: "testnet",
+    networkPassphrase: Networks.TESTNET,
+    homeDomain: TEST_HOME_DOMAIN,
+    webAuthDomain: TEST_WEB_AUTH_DOMAIN,
+    serverSecret: TEST_SERVER_KEYPAIR.secret(),
+    serverAddress: TEST_SERVER_KEYPAIR.publicKey(),
+    tokenSecret: "test-only-token-secret-0123456789abcdef",
+    tokenIssuer: "guildpass-test",
+    tokenAudience: "guildpass-test-api",
+    tokenTtlSeconds: 900,
+    challengeTtlSeconds: 900,
+    ...overrides
+  };
+}
+
+/**
+ * Countersigns an issued challenge XDR with the given client keypair,
+ * exactly as a wallet would.
+ */
+export function signChallenge(
+  challengeXdr: string,
+  keypair: Keypair,
+  networkPassphrase: string = Networks.TESTNET
+): string {
+  const tx = TransactionBuilder.fromXDR(
+    challengeXdr,
+    networkPassphrase
+  ) as import("@stellar/stellar-sdk").Transaction;
+  tx.sign(keypair);
+  return tx.toEnvelope().toXDR("base64");
+}

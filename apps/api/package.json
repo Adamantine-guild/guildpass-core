@@ -8,15 +8,20 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "test": "node --test dist/**/*.test.js",
+    "test": "node --test \"dist/**/*.test.js\"",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio"
   },
   "dependencies": {
+    "@guildpass/rate-limit": "workspace:*",
     "@guildpass/shared-types": "workspace:*",
+    "@guildpass/stellar-network-config": "workspace:*",
+    "@guildpass/stellar-utils": "workspace:*",
     "@prisma/client": "^6.4.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "fastify": "^4.29.1",
+    "jose": "^6.3.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
