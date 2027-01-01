@@ -12,7 +12,10 @@ import { SessionService } from "../modules/auth/session.service.js";
 import { WalletService } from "../modules/wallets/wallet.service.js";
 import type { WalletRepository } from "../modules/wallets/wallet.repository.js";
 import type { AuthChallengeRepository } from "../modules/auth/challenge.repository.js";
-import type { AuthChallengeRecord } from "../modules/auth/types.js";
+import {
+  MemoryChallengeRepository,
+  MemoryWalletRepository
+} from "../testing/memory-repositories.js";
 import { AppError } from "../errors/app-error.js";
 import {
   TEST_CLIENT_KEYPAIR,
@@ -39,55 +42,6 @@ class EmptyCommunityRepository implements CommunityRepository {
   }
   async update() {
     return null;
-  }
-}
-
-class MemoryChallengeRepository implements AuthChallengeRepository {
-  records: AuthChallengeRecord[] = [];
-  private seq = 0;
-  async create(record: {
-    accountAddress: string;
-    homeDomain: string;
-    nonce: string;
-    network: string;
-    expiresAt: Date;
-  }) {
-    const row: AuthChallengeRecord = {
-      id: `ch-${++this.seq}`,
-      ...record,
-      consumedAt: null,
-      createdAt: new Date()
-    };
-    this.records.push(row);
-    return row;
-  }
-  async findByNonce(nonce: string, network: string) {
-    return this.records.find((r) => r.nonce === nonce && r.network === network) ?? null;
-  }
-  async consume(id: string, now = new Date()) {
-    const row = this.records.find((r) => r.id === id);
-    if (!row || row.consumedAt !== null || row.expiresAt <= now) return false;
-    row.consumedAt = now;
-    return true;
-  }
-}
-
-class MemoryWalletRepository implements WalletRepository {
-  rows = new Map<string, import("../modules/wallets/wallet.repository.js").Wallet>();
-  async findByAddress(address: string, network: string) {
-    return this.rows.get(`${address}:${network}`) ?? null;
-  }
-  async create(input: { address: string; network: string }) {
-    const key = `${input.address}:${input.network}`;
-    if (this.rows.has(key)) throw new AppError("CONFLICT", "duplicate");
-    const row = {
-      id: `w-${this.rows.size + 1}`,
-      ...input,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    this.rows.set(key, row);
-    return row;
   }
 }
 

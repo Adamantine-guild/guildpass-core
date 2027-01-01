@@ -122,18 +122,21 @@ What exists today, verified against the repository:
   rate limiting, audit-chain primitives, governance calculation primitives,
   etc.). These are **implemented but not yet wired into application
   services**;
-- a Fastify API (`apps/api`) exposing only operational endpoints:
-  `GET /health` (liveness) and `GET /ready` (readiness);
+- a Fastify API (`apps/api`) exposing operational endpoints
+  (`GET /health`, `GET /ready`), SEP-10 wallet authentication
+  (`GET/POST /auth`, `GET /auth/me`) and the versioned Community HTTP
+  API (`/v1/communities` — create, authorised list/get/update);
 - a consistent application error contract and central Fastify error
-  handler;
-- the **Community domain** implemented as internal application services:
-  validation, a repository interface, a Prisma/PostgreSQL adapter, and a
-  `CommunityService` supporting create, get-by-id, get-by-slug, bounded
-  cursor pagination, and update — **not yet exposed over HTTP**;
-- SEP-10 Stellar wallet authentication (`GET/POST /auth`, `GET /auth/me`)
-  with persistent single-use challenges, JWT sessions, wallet identity
-  persistence, and community-scoped authorisation primitives — internal
-  services only; no community business endpoints yet;
+  handler, plus a generated OpenAPI contract at `GET /openapi.json`;
+- the **Community domain** implemented as application services:
+  validation, repository interfaces, Prisma/PostgreSQL adapters,
+  `CommunityService` (create, get-by-id, get-by-slug, bounded cursor
+  pagination, update), atomic ownership bootstrap
+  (`CommunityCreationService`) and authorised access
+  (`CommunityAccessService`) — exposed over `/v1/communities`;
+- SEP-10 Stellar wallet authentication with persistent single-use
+  challenges, JWT sessions, wallet identity persistence, and
+  community-scoped authorisation enforced at the database level;
 - a Prisma schema and initial migration for Community, Wallet, Member,
   Membership, RoleDefinition, RoleAssignment and AuthChallenge;
 - PostgreSQL and Redis local infrastructure via Docker Compose
@@ -143,12 +146,11 @@ What exists today, verified against the repository:
 - CI validation including Prisma client generation, schema validation,
   migrations and integration tests.
 
-What does **not** exist yet: authenticated business HTTP endpoints,
-Members/Roles/Passes/Access services, pass issuance, access evaluation
-wiring, Redis usage, and Soroban contracts. Authentication and
-authorisation primitives exist but community operations must not be
-exposed publicly until the Phase 05 community HTTP API lands on top of
-them.
+What does **not** exist yet: Members/Roles/Passes/Access endpoints,
+member or role management, ownership transfer, community deletion, pass
+issuance, access evaluation wiring, Redis usage, and Soroban contracts.
+The Community HTTP API exists on the implementation branch but must not
+be considered production-ready until later hardening phases.
 
 Additional functionality is being added through scoped contributor issues.
 
@@ -241,7 +243,18 @@ domain type `@guildpass/shared-types` `Community`). **"Guild" is a
 product-facing alias** for Community in frontend/SDK terminology — it is
 not a separate entity and has no dedicated model.
 
-## Implemented operations (internal services, no HTTP endpoints yet)
+## Public HTTP API
+
+`/v1/communities` is the first versioned business API. All endpoints
+require a SEP-10 bearer token; Community creation atomically bootstraps
+the creator as initial administrator; listing/get/update are scoped to
+communities where the caller holds the required permission, with 404
+resource concealment. The full contract — including error codes,
+pagination, ownership invariants and rate-limit caveats — is documented
+in [`docs/community-api.md`](docs/community-api.md), and the
+machine-readable OpenAPI document is served at `GET /openapi.json`.
+
+## Implemented operations (internal services)
 
 `CommunityService` (`apps/api/src/modules/communities/`) supports:
 
@@ -263,6 +276,13 @@ not a separate entity and has no dedicated model.
 
 Name rules: string, trimmed, 1–100 Unicode code points, no control
 characters.
+
+> **Important**: `CommunityService.create` performs **no** ownership
+> bootstrap — it only writes the Community row. The public
+> `POST /v1/communities` path uses `CommunityCreationService`, which
+> atomically creates the Community plus Member, Membership, owner
+> RoleDefinition and RoleAssignment in one transaction. Future public
+> routes must not bypass the bootstrap operation.
 
 ## Persistence
 

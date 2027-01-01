@@ -19,6 +19,19 @@ export const TEST_OTHER_KEYPAIR = Keypair.fromSecret(
   "SDXPMVPFHUHNRDSINITDPZYYPBREWK5IE4EUZSMJHVZY5MQXLXVACVAL"
 );
 
+/**
+ * Dedicated keypairs for the Phase 05 end-to-end workflow suite.
+ * They MUST NOT reuse TEST_CLIENT_KEYPAIR/TEST_OTHER_KEYPAIR: the
+ * auth integration suite deletes wallet rows for those addresses
+ * during cleanup, and parallel test files share one test database.
+ */
+export const TEST_E2E_KEYPAIR_A = Keypair.fromSecret(
+  "SCKV224MG6GX7E5E3Y2COZFWT5VVOIMPAHTHAXVN5YE7PLV2SOHZ24ND"
+);
+export const TEST_E2E_KEYPAIR_B = Keypair.fromSecret(
+  "SD6MICFNSFMPLHHSA7BON42GOFVNSECD3KOQ7URTCBLI32WKMNR2LMP6"
+);
+
 export const TEST_HOME_DOMAIN = "auth.test.guildpass";
 export const TEST_WEB_AUTH_DOMAIN = "auth.test.guildpass";
 

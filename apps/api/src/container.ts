@@ -9,6 +9,11 @@ import { AuthenticationService } from "./modules/auth/authentication.service.js"
 import { SessionService } from "./modules/auth/session.service.js";
 import { AuthorisationService } from "./modules/authorisation/authorisation.service.js";
 import { PrismaAuthorisationRepository } from "./infrastructure/database/authorisation.repository.js";
+import { CommunityCreationService } from "./modules/communities/community-creation.service.js";
+import { CommunityAccessService } from "./modules/communities/community-access.service.js";
+import { PrismaCommunityBootstrapRepository } from "./infrastructure/database/community-bootstrap.repository.js";
+import { PrismaAccessibleCommunityRepository } from "./infrastructure/database/community-access.repository.js";
+import { PrismaCommunityUnitOfWork } from "./infrastructure/database/community-unit-of-work.js";
 
 /**
  * Application service composition root.
@@ -30,6 +35,8 @@ export interface AppServices {
   authentication?: AuthenticationService;
   sessions?: SessionService;
   authorisation?: AuthorisationService;
+  communityCreation?: CommunityCreationService;
+  communityAccess?: CommunityAccessService;
 }
 
 export function createServices(
@@ -40,9 +47,26 @@ export function createServices(
   const walletRepository = new PrismaWalletRepository(prisma);
   const wallets = new WalletService(walletRepository);
 
+  const community = new CommunityService(communityRepository);
+  const authorisation = new AuthorisationService(
+    new PrismaAuthorisationRepository(prisma)
+  );
+
   const services: AppServices = {
-    community: new CommunityService(communityRepository),
-    wallets
+    community,
+    wallets,
+    authorisation,
+    // Public Community workflows: atomic ownership bootstrap for
+    // creation, and the authorised access service for list/get/update.
+    communityCreation: new CommunityCreationService(
+      new PrismaCommunityBootstrapRepository(prisma)
+    ),
+    communityAccess: new CommunityAccessService(
+      authorisation,
+      community,
+      new PrismaAccessibleCommunityRepository(prisma),
+      new PrismaCommunityUnitOfWork(prisma)
+    )
   };
 
   if (authConfig) {
@@ -55,9 +79,7 @@ export function createServices(
       sessions
     );
     services.sessions = sessions;
-    services.authorisation = new AuthorisationService(
-      new PrismaAuthorisationRepository(prisma)
-    );
+    services.authorisation = authorisation;
   }
 
   return services;

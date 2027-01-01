@@ -775,6 +775,24 @@ The API should not expose raw Prisma objects directly.
 
 Public response contracts should remain intentional and stable.
 
+## Implemented surface (Phase 04/05)
+
+- `GET /health`, `GET /ready` — unauthenticated operational endpoints.
+- `GET /auth`, `POST /auth`, `GET /auth/me` — SEP-10 wallet
+  authentication and principal resolution (see
+  `docs/authentication.md`).
+- `/v1/communities` — versioned business API: create (atomic ownership
+  bootstrap), authorised keyset-paginated list, get and update, all
+  bearer-authenticated with database-backed permission enforcement and
+  404 resource concealment (see `docs/community-api.md`).
+
+Conventions established for reuse by later modules: `/v1` namespace,
+strict request schemas (no unknown fields, no type coercion), ISO 8601
+dates, `{items, nextCursor}` keyset pagination, the standard error
+envelope, and a generated OpenAPI contract at `GET /openapi.json`.
+Routes validate transport input only — they never run Prisma queries,
+permission logic or transaction orchestration themselves.
+
 ---
 
 # 26. Error Model

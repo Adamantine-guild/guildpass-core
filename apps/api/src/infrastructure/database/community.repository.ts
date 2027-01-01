@@ -70,7 +70,9 @@ function mapWriteError(error: unknown): never {
  *   lookahead; queries are always bounded.
  */
 export class PrismaCommunityRepository implements CommunityRepository {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient | Prisma.TransactionClient
+  ) {}
 
   async create(input: { name: string; slug: string }): Promise<Community> {
     try {

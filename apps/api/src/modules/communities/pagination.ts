@@ -1,3 +1,4 @@
+import { AppError } from "../../errors/app-error.js";
 import type { CommunityCursor } from "./types.js";
 
 /**
@@ -54,4 +55,67 @@ export function decodeCommunityCursor(cursor: string): CommunityCursor | null {
     return null;
   }
   return { createdAt, id: i };
+}
+
+/**
+ * Parses a public list query (`cursor`, `limit`) into repository input.
+ * Shared by the internal CommunityService and the authorised public
+ * listing so both enforce identical pagination rules.
+ *
+ * `limit` accepts a number or a decimal string because HTTP query
+ * parameters always arrive as strings; anything else is rejected.
+ */
+export function parseCommunityListQuery(query: unknown): {
+  cursor: CommunityCursor | null;
+  limit: number;
+} {
+  if (typeof query !== "object" || query === null || Array.isArray(query)) {
+    throw new AppError("VALIDATION_FAILED", "List query must be an object.");
+  }
+  const q = query as Record<string, unknown>;
+
+  // Strict contract: unknown query parameters are rejected rather than
+  // silently ignored (transport schemas may strip them before this
+  // layer in some configurations — enforce here regardless).
+  for (const key of Object.keys(q)) {
+    if (key !== "cursor" && key !== "limit") {
+      throw new AppError(
+        "VALIDATION_FAILED",
+        `Unsupported list parameter "${key}".`
+      );
+    }
+  }
+
+  let cursor: CommunityCursor | null = null;
+  if (q.cursor !== undefined) {
+    if (typeof q.cursor !== "string") {
+      throw new AppError("VALIDATION_FAILED", "Pagination cursor must be a string.");
+    }
+    cursor = decodeCommunityCursor(q.cursor);
+    if (!cursor) {
+      throw new AppError("VALIDATION_FAILED", "Pagination cursor is malformed.");
+    }
+  }
+
+  let limit = DEFAULT_PAGE_SIZE;
+  if (q.limit !== undefined) {
+    let candidate: unknown = q.limit;
+    if (typeof candidate === "string" && /^[0-9]+$/.test(candidate)) {
+      candidate = Number(candidate);
+    }
+    if (
+      typeof candidate !== "number" ||
+      !Number.isInteger(candidate) ||
+      candidate < 1 ||
+      candidate > MAX_PAGE_SIZE
+    ) {
+      throw new AppError(
+        "VALIDATION_FAILED",
+        `Page size must be an integer between 1 and ${MAX_PAGE_SIZE}.`
+      );
+    }
+    limit = candidate;
+  }
+
+  return { cursor, limit };
 }
