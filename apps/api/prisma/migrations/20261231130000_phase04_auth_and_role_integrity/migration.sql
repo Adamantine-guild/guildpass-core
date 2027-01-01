@@ -10,6 +10,33 @@
 -- 3. New AuthChallenge table provides persistent, atomically-consumed
 --    SEP-10 challenges (replay protection that works across API
 --    instances).
+--
+-- The whole migration runs in a single transaction so a failure leaves
+-- the database untouched. A pre-flight check rejects databases that
+-- already contain cross-community RoleAssignment rows (permitted by the
+-- pre-Phase-04 schema): those rows cannot satisfy both compound foreign
+-- keys, and silently deleting or rewriting them is not acceptable. The
+-- migration fails loudly with an actionable error instead; an operator
+-- must resolve the inconsistent assignments and re-run.
+
+BEGIN;
+
+DO $$
+DECLARE
+  bad_assignments INTEGER;
+BEGIN
+  SELECT count(*) INTO bad_assignments
+  FROM "RoleAssignment" ra
+  JOIN "Member" m ON m."id" = ra."memberId"
+  JOIN "RoleDefinition" rd ON rd."id" = ra."roleDefinitionId"
+  WHERE m."communityId" <> rd."communityId";
+
+  IF bad_assignments > 0 THEN
+    RAISE EXCEPTION
+      'Phase 04 migration aborted: % RoleAssignment row(s) assign a RoleDefinition from a different community than the assigned Member. Resolve or remove these cross-community assignments, then re-run the migration.',
+      bad_assignments;
+  END IF;
+END $$;
 
 -- AlterTable: RoleAssignment gains communityId (backfilled below)
 ALTER TABLE "RoleAssignment" ADD COLUMN "communityId" TEXT;
@@ -20,8 +47,8 @@ ALTER TABLE "RoleAssignment" ADD COLUMN "communityId" TEXT;
 ALTER TABLE "RoleDefinition" ADD COLUMN "permissions" TEXT[] NOT NULL DEFAULT '{}';
 
 -- Backfill communityId from the assigned Member's community before the
--- column is constrained. Any orphaned rows would violate NOT NULL; the
--- existing FK on memberId guarantees every row has a Member.
+-- column is constrained. The pre-flight check guarantees every row's
+-- RoleDefinition belongs to that same community.
 UPDATE "RoleAssignment" ra
 SET "communityId" = m."communityId"
 FROM "Member" m
@@ -73,3 +100,5 @@ CREATE TABLE "AuthChallenge" (
 CREATE INDEX "AuthChallenge_accountAddress_consumedAt_idx" ON "AuthChallenge"("accountAddress", "consumedAt");
 CREATE INDEX "AuthChallenge_expiresAt_idx" ON "AuthChallenge"("expiresAt");
 CREATE INDEX "AuthChallenge_nonce_idx" ON "AuthChallenge"("nonce");
+
+COMMIT;

@@ -45,6 +45,10 @@ class FakeChallengeRepository implements AuthChallengeRepository {
   }
 
   async consume(id: string, now: Date = new Date()) {
+    if (this.failNextConsume) {
+      this.failNextConsume = false;
+      throw new Error("simulated database failure");
+    }
     const row = this.records.find((r) => r.id === id);
     if (!row || row.consumedAt !== null || row.expiresAt.getTime() <= now.getTime()) {
       return false;
@@ -52,6 +56,9 @@ class FakeChallengeRepository implements AuthChallengeRepository {
     row.consumedAt = now;
     return true;
   }
+
+  /** Test hook: make the next consume() call throw. */
+  failNextConsume = false;
 }
 
 class FakeWalletRepository implements WalletRepository {
@@ -126,6 +133,13 @@ describe("AuthenticationService.issueChallenge", () => {
       }),
       (e: unknown) => e instanceof AppError && e.code === "VALIDATION_FAILED"
     );
+    await assert.rejects(
+      service.issueChallenge({
+        account: TEST_CLIENT_KEYPAIR.publicKey(),
+        clientDomain: "client.example.com"
+      }),
+      (e: unknown) => e instanceof AppError && e.code === "VALIDATION_FAILED"
+    );
   });
 });
 
@@ -143,6 +157,53 @@ describe("AuthenticationService.authenticate", () => {
     const principal = await sessions.verifyAccessToken(result.token);
     assert.equal(principal.accountAddress, TEST_CLIENT_KEYPAIR.publicKey());
     assert.equal(principal.walletId, result.wallet.id);
+  });
+
+  it("does not burn a legitimate challenge on an invalid submission", async () => {
+    const { service } = makeService();
+    const issued = await service.issueChallenge({
+      account: TEST_CLIENT_KEYPAIR.publicKey()
+    });
+    // Same challenge, wrongly signed — must be rejected WITHOUT consuming.
+    const badSigned = signChallenge(issued.transaction, TEST_OTHER_KEYPAIR);
+    await assert.rejects(
+      service.authenticate(badSigned),
+      (e: unknown) => e instanceof AppError && e.code === "VALIDATION_FAILED"
+    );
+    // The correctly signed version of the SAME challenge must still work.
+    const goodSigned = signChallenge(issued.transaction, TEST_CLIENT_KEYPAIR);
+    const result = await service.authenticate(goodSigned);
+    assert.equal(result.wallet.address, TEST_CLIENT_KEYPAIR.publicKey());
+  });
+
+  it("does not burn a legitimate challenge on a corrupted submission", async () => {
+    const { service } = makeService();
+    const issued = await service.issueChallenge({
+      account: TEST_CLIENT_KEYPAIR.publicKey()
+    });
+    // Corrupt the payload — fails parsing/verification before consumption.
+    const corrupted =
+      issued.transaction.slice(0, -8) +
+      (issued.transaction.endsWith("A") ? "B" : "A") +
+      issued.transaction.slice(-7);
+    await assert.rejects(
+      service.authenticate(corrupted),
+      (e: unknown) => e instanceof AppError
+    );
+    // The intact challenge must still authenticate.
+    const goodSigned = signChallenge(issued.transaction, TEST_CLIENT_KEYPAIR);
+    const result = await service.authenticate(goodSigned);
+    assert.ok(result.token);
+  });
+
+  it("propagates database failure during challenge consumption", async () => {
+    const { service, challenges } = makeService();
+    const { signed } = await issueAndSign(service);
+    challenges.failNextConsume = true;
+    await assert.rejects(service.authenticate(signed), /simulated database failure/);
+    // Challenge remains unconsumed — a retry with a valid signature can succeed.
+    const result = await service.authenticate(signed);
+    assert.ok(result.token);
   });
 
   it("rejects replay of the same signed challenge", async () => {

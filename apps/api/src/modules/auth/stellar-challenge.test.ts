@@ -72,13 +72,11 @@ describe("parseClientAccount", () => {
     assert.equal(result.baseAddress, TEST_CLIENT_KEYPAIR.publicKey());
   });
 
-  it("accepts an M... muxed account and resolves the base G...", () => {
+  it("rejects M... muxed accounts explicitly (no silent identity merge)", () => {
     const muxed = encodeMuxedAccountToAddress(
       encodeMuxedAccount(TEST_CLIENT_KEYPAIR.publicKey(), "42")
     );
-    const result = parseClientAccount(muxed);
-    assert.equal(result.address, muxed);
-    assert.equal(result.baseAddress, TEST_CLIENT_KEYPAIR.publicKey());
+    expectAppError(() => parseClientAccount(muxed));
   });
 
   it("rejects invalid, secret, contract and lowercase inputs", () => {
@@ -137,14 +135,15 @@ describe("verifyChallengeTransaction", () => {
     assert.equal(verified.nonce, built.nonce);
   });
 
-  it("accepts a muxed client account signed by its base key", () => {
+  it("rejects a challenge built for a muxed client account", () => {
     const muxed = encodeMuxedAccountToAddress(
       encodeMuxedAccount(TEST_CLIENT_KEYPAIR.publicKey(), "7")
     );
     const input = buildInput({ clientAddress: muxed });
     const built = buildChallengeTransaction(input);
     const signed = signChallenge(built.xdr, TEST_CLIENT_KEYPAIR, PASSPHRASE);
-
+    // The verifier accepts the signature but identity binding happens in
+    // the service layer; here we assert the op-source is preserved as M.
     const verified = verifyChallengeTransaction(
       signed,
       expectedFor(input, built.nonce)

@@ -1,12 +1,10 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
 import { CommunityService } from "../../modules/communities/community.service.js";
 import { PrismaCommunityRepository } from "./community.repository.js";
 import { AppError } from "../../errors/app-error.js";
+import { applyTestMigrations } from "../../testing/apply-migrations.js";
 
 /**
  * PostgreSQL integration tests for the Community repository.
@@ -28,6 +26,19 @@ const SAFE_TO_RUN =
 
 const describeDb = SAFE_TO_RUN ? describe : describe.skip;
 
+// CI enforcement: when running under GitHub Actions, a missing or unsafe
+// test database configuration must FAIL the suite, not silently skip —
+// mandatory PostgreSQL verification cannot be optional in CI.
+if (!SAFE_TO_RUN && process.env.CI) {
+  describe("PostgreSQL integration enforcement", () => {
+    it("requires a safe DATABASE_URL_TEST in CI", () => {
+      assert.fail(
+        "DATABASE_URL_TEST is missing or unsafe; mandatory PostgreSQL integration tests cannot be skipped in CI."
+      );
+    });
+  });
+}
+
 if (TEST_DATABASE_URL && !SAFE_TO_RUN) {
   console.warn(
     `[integration] DATABASE_URL_TEST database "${DB_NAME}" does not contain "test"; suite skipped for safety.`
@@ -35,26 +46,6 @@ if (TEST_DATABASE_URL && !SAFE_TO_RUN) {
 } else if (!TEST_DATABASE_URL) {
   console.warn(
     "[integration] DATABASE_URL_TEST not set; PostgreSQL integration tests skipped."
-  );
-}
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const apiRoot = path.resolve(here, "../../..");
-const schemaPath = path.join(apiRoot, "prisma", "schema.prisma");
-
-function applyMigrations() {
-  execFileSync(
-    "pnpm",
-    ["exec", "prisma", "migrate", "deploy", "--schema", schemaPath],
-    {
-      cwd: apiRoot,
-      env: {
-        ...process.env,
-        DATABASE_URL: TEST_DATABASE_URL,
-        DIRECT_URL: TEST_DATABASE_URL
-      },
-      stdio: "pipe"
-    }
   );
 }
 
@@ -72,7 +63,7 @@ describeDb("Community repository — PostgreSQL integration", () => {
   }
 
   before(() => {
-    applyMigrations();
+    applyTestMigrations();
     prisma = new PrismaClient({ datasources: { db: { url: TEST_DATABASE_URL } } });
     service = new CommunityService(new PrismaCommunityRepository(prisma));
   });

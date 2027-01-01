@@ -20,14 +20,19 @@ import {
  * Orchestrates the challenge lifecycle:
  *
  *   issueChallenge  → build + persist a single-use challenge
- *   authenticate    → parse claims → load challenge → atomically consume
- *                     → verify structure & signatures → ensure wallet →
- *                     issue session token
+ *   authenticate    → parse claims → load challenge → verify binding →
+ *                     verify structure & signatures → atomically consume
+ *                     → ensure wallet → issue session token
  *
- * Challenges are consumed BEFORE signature verification completes:
- * consumption is the replay gate, and a failed verification still burns
- * the challenge (single-use semantics). Expired or already-consumed
- * challenges can never produce a session.
+ * Consumption is the LAST gate before identity issuance: malformed or
+ * badly-signed submissions are rejected WITHOUT burning a legitimate
+ * challenge, while the atomic consume remains the authoritative
+ * replay-prevention boundary. A challenge is only consumed once its
+ * transaction has fully verified; concurrent valid submissions race on
+ * the consume and exactly one wins. Trade-off: if wallet persistence or
+ * token issuance fails AFTER consumption, the challenge is spent and the
+ * client must request a new one — acceptable, since both failures are
+ * infrastructure errors, not attacker-controlled outcomes.
  */
 export class AuthenticationService {
   constructor(
@@ -66,8 +71,18 @@ export class AuthenticationService {
         "Memo-scoped authentication is not supported."
       );
     }
-    // client_domain is intentionally ignored: this server does not
-    // perform client-domain verification (SEP-10 permits ignoring it).
+    // client_domain verification is not supported; reject rather than
+    // silently ignore a security-relevant parameter.
+    if (
+      params.clientDomain !== undefined &&
+      params.clientDomain !== null &&
+      params.clientDomain !== ""
+    ) {
+      throw new AppError(
+        "VALIDATION_FAILED",
+        "client_domain verification is not supported."
+      );
+    }
 
     const built = buildChallengeTransaction({
       serverSecret: this.config.serverSecret,
@@ -123,17 +138,9 @@ export class AuthenticationService {
       );
     }
 
-    // 3. Atomically consume — the single-use / replay gate.
-    const consumed = await this.challenges.consume(record.id, now);
-    if (!consumed) {
-      throw new AppError(
-        "VALIDATION_FAILED",
-        "The authentication challenge is invalid, expired, or already used."
-      );
-    }
-
-    // 4. Full structural + signature verification against the stored
-    //    challenge parameters.
+    // 3. Full structural + signature verification against the stored
+    //    challenge parameters — BEFORE consumption, so invalid
+    //    submissions cannot burn a legitimate challenge.
     const verified = verifyChallengeTransaction(signedTransactionXdr, {
       serverAddress: this.config.serverAddress,
       serverSecret: this.config.serverSecret,
@@ -144,8 +151,19 @@ export class AuthenticationService {
       nonce: record.nonce
     });
 
-    // Identity is the base ed25519 account; an M... challenge resolves
-    // to its underlying G... wallet identity.
+    // 4. Atomically consume — the authoritative single-use / replay gate.
+    //    Only a fully-verified challenge can reach this point.
+    const consumed = await this.challenges.consume(record.id, new Date());
+    if (!consumed) {
+      throw new AppError(
+        "VALIDATION_FAILED",
+        "The authentication challenge is invalid, expired, or already used."
+      );
+    }
+
+    // Identity is the base ed25519 G... account. Muxed (M...) accounts
+    // are rejected during verification — they are not a supported
+    // identity mode (see stellar-challenge.ts).
     const wallet = await this.wallets.ensure(verified.baseAddress, this.config.networkPassphrase);
 
     // 5. Issue the session token for the wallet identity.

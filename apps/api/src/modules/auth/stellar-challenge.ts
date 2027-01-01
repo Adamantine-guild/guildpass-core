@@ -17,22 +17,27 @@ import { AppError } from "../../errors/app-error.js";
  * protection and token issuance live in the application services.
  *
  * Supported client account types:
- * - `G...` standard accounts.
- * - `M...` muxed accounts. The challenge binds to the muxed address, but
- *   the wallet identity resolves to the underlying base `G...` account
- *   (see docs/authentication.md — muxed sub-account separation is a
- *   documented MVP limitation).
+ * - `G...` standard accounts ONLY.
+ *
+ * `M...` muxed accounts are explicitly REJECTED: resolving them to the
+ * underlying base `G...` identity would silently merge distinct
+ * sub-account identities, which is unsafe until the intended identity
+ * model (e.g. `G...:memo`-style principals) is designed. Re-enable only
+ * with that model.
  *
  * Account types NOT supported (documented deviations from full SEP-10):
+ * - Muxed accounts (`M...`) — rejected, see above.
  * - Contract accounts (`C...`), pre-auth transactions, claimable
  *   balances, and other non-ed25519 StrKey types.
  * - `client_domain` operations are rejected if present.
  * - Transaction `memo` values are rejected (the challenge endpoints do
  *   not accept a `memo` parameter).
  * - Signer threshold evaluation requires Horizon; without it we require
- *   a valid master-key (`G...` base) signature and do not evaluate
+ *   a valid master-key (`G...`) signature and do not evaluate
  *   on-chain signer weights. Accounts whose master key has zero weight
  *   are therefore not distinguishable — see the security documentation.
+ *   This is a RESTRICTED authentication mode, not mainnet-ready
+ *   unrestricted authentication.
  */
 
 export interface ChallengeBuildInput {
@@ -78,9 +83,10 @@ function invalidChallenge(message: string): never {
 }
 
 /**
- * Parses a client-supplied account parameter. Returns the address as
- * given plus the base `G...` identity. Rejects anything that is not a
- * well-formed G or M ed25519 account address.
+ * Parses a client-supplied account parameter. Only canonical `G...`
+ * ed25519 account addresses are accepted; `M...` muxed accounts are
+ * rejected explicitly rather than silently resolved to their base
+ * account (which would merge distinct sub-account identities).
  */
 export function parseClientAccount(input: unknown): {
   address: string;
@@ -90,6 +96,12 @@ export function parseClientAccount(input: unknown): {
     invalidChallenge("A Stellar account address is required.");
   }
   const address = input.trim();
+
+  if (address.startsWith("M")) {
+    invalidChallenge(
+      "Muxed (M...) accounts are not supported; use the underlying G... account."
+    );
+  }
 
   if (address.startsWith("G")) {
     try {
@@ -103,19 +115,7 @@ export function parseClientAccount(input: unknown): {
     invalidChallenge("The account address is not a valid Stellar account.");
   }
 
-  if (address.startsWith("M")) {
-    try {
-      const base = extractBaseAddress(address);
-      if (base.startsWith("G") && base !== address) {
-        return { address, baseAddress: base };
-      }
-    } catch {
-      // fall through to rejection
-    }
-    invalidChallenge("The account address is not a valid muxed account.");
-  }
-
-  invalidChallenge("Only Stellar account (G...) or muxed account (M...) addresses are supported.");
+  invalidChallenge("Only Stellar account (G...) addresses are supported.");
 }
 
 /**

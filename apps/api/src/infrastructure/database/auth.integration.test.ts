@@ -1,8 +1,5 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
 import { WalletService } from "../../modules/wallets/wallet.service.js";
 import { PrismaWalletRepository } from "./wallet.repository.js";
@@ -11,6 +8,7 @@ import { PrismaAuthorisationRepository } from "./authorisation.repository.js";
 import { AuthorisationService } from "../../modules/authorisation/authorisation.service.js";
 import { AppError } from "../../errors/app-error.js";
 import { TEST_CLIENT_KEYPAIR } from "../../testing/stellar.js";
+import { applyTestMigrations } from "../../testing/apply-migrations.js";
 import { Networks } from "@stellar/stellar-sdk";
 
 /**
@@ -30,6 +28,18 @@ const SAFE_TO_RUN =
 
 const describeDb = SAFE_TO_RUN ? describe : describe.skip;
 
+// CI enforcement: when running under GitHub Actions, a missing or unsafe
+// test database configuration must FAIL the suite, not silently skip.
+if (!SAFE_TO_RUN && process.env.CI) {
+  describe("PostgreSQL integration enforcement", () => {
+    it("requires a safe DATABASE_URL_TEST in CI", () => {
+      assert.fail(
+        "DATABASE_URL_TEST is missing or unsafe; mandatory PostgreSQL integration tests cannot be skipped in CI."
+      );
+    });
+  });
+}
+
 if (TEST_DATABASE_URL && !SAFE_TO_RUN) {
   console.warn(
     `[integration] DATABASE_URL_TEST database "${DB_NAME}" does not contain "test"; suite skipped for safety.`
@@ -37,26 +47,6 @@ if (TEST_DATABASE_URL && !SAFE_TO_RUN) {
 } else if (!TEST_DATABASE_URL) {
   console.warn(
     "[integration] DATABASE_URL_TEST not set; Phase 04 PostgreSQL integration tests skipped."
-  );
-}
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const apiRoot = path.resolve(here, "../../..");
-const schemaPath = path.join(apiRoot, "prisma", "schema.prisma");
-
-function applyMigrations() {
-  execFileSync(
-    "pnpm",
-    ["exec", "prisma", "migrate", "deploy", "--schema", schemaPath],
-    {
-      cwd: apiRoot,
-      env: {
-        ...process.env,
-        DATABASE_URL: TEST_DATABASE_URL,
-        DIRECT_URL: TEST_DATABASE_URL
-      },
-      stdio: "pipe"
-    }
   );
 }
 
@@ -76,7 +66,7 @@ describeDb("Auth & authorisation — PostgreSQL integration", () => {
   const createdWalletIds: string[] = [];
 
   before(() => {
-    applyMigrations();
+    applyTestMigrations();
     prisma = new PrismaClient({ datasources: { db: { url: TEST_DATABASE_URL } } });
     walletService = new WalletService(new PrismaWalletRepository(prisma));
     challengeRepo = new PrismaAuthChallengeRepository(prisma);
@@ -261,6 +251,193 @@ describeDb("Auth & authorisation — PostgreSQL integration", () => {
     );
     assert.equal(decision.allowed, false);
     assert.equal(decision.reason, "not_a_member");
+  });
+
+  it("denies expired, suspended, and missing memberships", async () => {
+    const wallet = await walletService.ensure(walletAddress, NETWORK);
+
+    const cases: Array<{
+      slug: string;
+      state: string | null;
+      expiresAt: Date | null;
+      expected: string;
+    }> = [
+      { slug: `gate-none-${suffix}`, state: null, expiresAt: null, expected: "membership_inactive" },
+      { slug: `gate-susp-${suffix}`, state: "suspended", expiresAt: null, expected: "membership_inactive" },
+      { slug: `gate-exp-${suffix}`, state: "active", expiresAt: new Date(Date.now() - 1000), expected: "membership_expired" }
+    ];
+
+    const principal = {
+      walletId: wallet.id,
+      accountAddress: wallet.address,
+      network: wallet.network,
+      sessionId: "it-session"
+    };
+
+    for (const c of cases) {
+      const community = await prisma.community.create({
+        data: { name: c.slug, slug: c.slug }
+      });
+      createdCommunityIds.push(community.id);
+      const communityRole = await prisma.roleDefinition.create({
+        data: {
+          communityId: community.id,
+          name: "full",
+          permissions: ["community:read"]
+        }
+      });
+      const member = await prisma.member.create({
+        data: { communityId: community.id, walletId: wallet.id }
+      });
+      if (c.state !== null) {
+        await prisma.membership.create({
+          data: { memberId: member.id, state: c.state, expiresAt: c.expiresAt }
+        });
+      }
+      await prisma.roleAssignment.create({
+        data: {
+          memberId: member.id,
+          roleDefinitionId: communityRole.id,
+          communityId: community.id
+        }
+      });
+
+      const decision = await authorisation.authorize(
+        principal,
+        community.id,
+        "community:read"
+      );
+      assert.equal(decision.allowed, false, c.slug);
+      assert.equal(decision.reason, c.expected, c.slug);
+    }
+  });
+
+  it("grants nothing for unknown persisted permission strings", async () => {
+    const wallet = await walletService.ensure(walletAddress, NETWORK);
+    const community = await prisma.community.create({
+      data: { name: "Perm Guild", slug: `perm-${suffix}` }
+    });
+    createdCommunityIds.push(community.id);
+    const role = await prisma.roleDefinition.create({
+      data: {
+        communityId: community.id,
+        name: "mislabeled",
+        permissions: ["admin:everything", "*", "community:read"]
+      }
+    });
+    const member = await prisma.member.create({
+      data: { communityId: community.id, walletId: wallet.id }
+    });
+    await prisma.membership.create({
+      data: { memberId: member.id, state: "active" }
+    });
+    await prisma.roleAssignment.create({
+      data: {
+        memberId: member.id,
+        roleDefinitionId: role.id,
+        communityId: community.id
+      }
+    });
+
+    const principal = {
+      walletId: wallet.id,
+      accountAddress: wallet.address,
+      network: wallet.network,
+      sessionId: "it-session"
+    };
+    const allowed = await authorisation.authorize(
+      principal,
+      community.id,
+      "community:read"
+    );
+    assert.equal(allowed.allowed, true);
+    // Unknown persisted strings must be filtered out of the granted set.
+    assert.deepEqual(allowed.permissions, ["community:read"]);
+
+    const denied = await authorisation.authorize(
+      principal,
+      community.id,
+      "members:manage"
+    );
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.reason, "missing_permission");
+  });
+
+  it("reflects role revocation and isolates multiple community memberships", async () => {
+    const wallet = await walletService.ensure(walletAddress, NETWORK);
+    const communityA = await prisma.community.create({
+      data: { name: "MultiA", slug: `multi-a-${suffix}` }
+    });
+    const communityB = await prisma.community.create({
+      data: { name: "MultiB", slug: `multi-b-${suffix}` }
+    });
+    createdCommunityIds.push(communityA.id, communityB.id);
+
+    const roleA = await prisma.roleDefinition.create({
+      data: {
+        communityId: communityA.id,
+        name: "member",
+        permissions: ["community:read"]
+      }
+    });
+    const roleB = await prisma.roleDefinition.create({
+      data: { communityId: communityB.id, name: "member", permissions: [] }
+    });
+
+    // Same wallet is a member of both communities; only A grants the permission.
+    for (const [community, role] of [
+      [communityA, roleA],
+      [communityB, roleB]
+    ] as const) {
+      const member = await prisma.member.create({
+        data: { communityId: community.id, walletId: wallet.id }
+      });
+      await prisma.membership.create({
+        data: { memberId: member.id, state: "active" }
+      });
+      await prisma.roleAssignment.create({
+        data: {
+          memberId: member.id,
+          roleDefinitionId: role.id,
+          communityId: community.id
+        }
+      });
+    }
+
+    const principal = {
+      walletId: wallet.id,
+      accountAddress: wallet.address,
+      network: wallet.network,
+      sessionId: "it-session"
+    };
+
+    const inA = await authorisation.authorize(
+      principal,
+      communityA.id,
+      "community:read"
+    );
+    assert.equal(inA.allowed, true);
+
+    const inB = await authorisation.authorize(
+      principal,
+      communityB.id,
+      "community:read"
+    );
+    assert.equal(inB.allowed, false);
+    assert.equal(inB.reason, "missing_permission");
+
+    // Revoke the role assignment in A: the very next decision must deny.
+    // Decisions are computed from persisted state, never token claims.
+    await prisma.roleAssignment.deleteMany({
+      where: { communityId: communityA.id, member: { walletId: wallet.id } }
+    });
+    const afterRevoke = await authorisation.authorize(
+      principal,
+      communityA.id,
+      "community:read"
+    );
+    assert.equal(afterRevoke.allowed, false);
+    assert.equal(afterRevoke.reason, "missing_permission");
   });
 
   it("enforces same-community role assignment at the database level", async () => {

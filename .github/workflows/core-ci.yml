@@ -80,11 +80,14 @@ jobs:
           DATABASE_URL: postgresql://ci:ci@localhost:5432/guildpass_ci
           DIRECT_URL: postgresql://ci:ci@localhost:5432/guildpass_ci
 
-      - name: Typecheck
-        run: pnpm typecheck
-
+      # Build runs before typecheck because @guildpass/shared-types resolves
+      # its types from dist/; workspace dependencies must be compiled before
+      # dependent packages can be typechecked on a fresh checkout.
       - name: Build
         run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
 
       # Apply existing migrations to the isolated CI database. The
       # integration suite also self-applies via `migrate deploy`

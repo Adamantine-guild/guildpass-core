@@ -70,14 +70,20 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
     await enforceLimit(verifyLimiter, `auth:verify:${request.ip}`);
 
     const body = request.body;
-    const transaction =
-      typeof body === "object" && body !== null
-        ? (body as Record<string, unknown>).transaction
-        : undefined;
-    if (transaction === undefined) {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new AppError("VALIDATION_FAILED", "A signed transaction is required.");
     }
-    return options.authentication.authenticate(transaction);
+    const fields = body as Record<string, unknown>;
+    // Strict contract: only `transaction` is accepted; unknown fields are
+    // rejected rather than silently ignored.
+    const unknown = Object.keys(fields).filter((key) => key !== "transaction");
+    if (unknown.length > 0) {
+      throw new AppError("VALIDATION_FAILED", "Unsupported request fields.");
+    }
+    if (fields.transaction === undefined) {
+      throw new AppError("VALIDATION_FAILED", "A signed transaction is required.");
+    }
+    return options.authentication.authenticate(fields.transaction);
   });
 
   app.get(
