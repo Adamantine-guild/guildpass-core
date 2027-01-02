@@ -21,10 +21,12 @@ This document explains the current architectural direction, major components, sy
 >   `docs/authentication.md` §42), Prisma schema + migrations,
 >   unit tests and PostgreSQL integration suites, and CI validation
 >   including migrations.
-> - **Designed but not implemented:** remaining domain modules (passes,
->   access, activity), pass issuance and access evaluation endpoints,
->   ownership transfer, community deletion, public self-registration,
->   Redis usage, events, and Soroban contracts under `contracts/`.
+> - **Designed but not implemented:** remaining domain modules (access,
+>   activity), access evaluation endpoints, ownership transfer, community
+>   deletion, public self-registration, Redis usage, events, and Soroban
+>   contracts under `contracts/`. The Pass lifecycle (PassDefinition +
+>   issued Pass persistence, issuance, lifecycle, holder self-service and
+>   derived validity) IS implemented — see `docs/pass-api.md`.
 >
 > Sections describing domain behaviour (membership flows, policy
 > evaluation services, governance services, etc.) describe the target

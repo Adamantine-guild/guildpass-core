@@ -35,6 +35,8 @@ export type AuthorisationDenyReason =
 export interface AuthorisationDecision {
   allowed: boolean;
   reason: AuthorisationDenyReason | null;
+  /** Member record id in the target community, when one exists. */
+  memberId: string | null;
   /** Permissions the member currently holds in this community. */
   permissions: CommunityPermission[];
 }
@@ -70,7 +72,12 @@ export class AuthorisationService {
 
     // Unknown permissions are denied outright — they can never be granted.
     if (!isCommunityPermission(permission)) {
-      return { allowed: false, reason: "unknown_permission", permissions: [] };
+      return {
+        allowed: false,
+        reason: "unknown_permission",
+        memberId: null,
+        permissions: []
+      };
     }
 
     const context = await this.authorisation.getAccessContext(
@@ -79,19 +86,31 @@ export class AuthorisationService {
     );
 
     if (!context.communityExists) {
-      return { allowed: false, reason: "community_not_found", permissions: [] };
+      return {
+        allowed: false,
+        reason: "community_not_found",
+        memberId: null,
+        permissions: []
+      };
     }
     if (!context.member) {
-      return { allowed: false, reason: "not_a_member", permissions: [] };
+      return {
+        allowed: false,
+        reason: "not_a_member",
+        memberId: null,
+        permissions: []
+      };
     }
 
     const membership = context.member.membership;
     const granted = knownPermissions(context.member.permissions);
+    const memberId = context.member.memberId;
 
     if (!membership || membership.state !== ACTIVE_MEMBERSHIP_STATE) {
       return {
         allowed: false,
         reason: "membership_inactive",
+        memberId,
         permissions: granted
       };
     }
@@ -99,6 +118,7 @@ export class AuthorisationService {
       return {
         allowed: false,
         reason: "membership_expired",
+        memberId,
         permissions: granted
       };
     }
@@ -107,10 +127,11 @@ export class AuthorisationService {
       return {
         allowed: false,
         reason: "missing_permission",
+        memberId,
         permissions: granted
       };
     }
 
-    return { allowed: true, reason: null, permissions: granted };
+    return { allowed: true, reason: null, memberId, permissions: granted };
   }
 }

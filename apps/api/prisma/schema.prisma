@@ -19,6 +19,8 @@ model Community {
   updatedAt       DateTime         @updatedAt
   members         Member[]
   roleDefinitions RoleDefinition[]
+  passDefinitions PassDefinition[]
+  passes          Pass[]
 
   @@index([slug])
 }
@@ -47,6 +49,8 @@ model Member {
   wallet          Wallet           @relation(fields: [walletId], references: [id], onDelete: Cascade)
   membership      Membership?
   roleAssignments RoleAssignment[]
+  heldPasses      Pass[]            @relation("PassHolder")
+  issuedPasses    Pass[]            @relation("PassIssuer")
 
   @@unique([communityId, walletId])
   @@unique([id, communityId])
@@ -99,6 +103,59 @@ model RoleAssignment {
   @@index([memberId])
   @@index([roleDefinitionId])
   @@index([communityId])
+}
+
+// Reusable community-controlled credential template. `state` gates new
+// issuance only; deactivating a definition never revokes issued Passes.
+model PassDefinition {
+  id                     String   @id @default(cuid())
+  communityId            String
+  name                   String
+  description            String?
+  state                  String   @default("active")
+  // Optional default validity duration applied at issuance when the
+  // request supplies no explicit expiresAt. Existing Passes are never
+  // retroactively changed by definition updates.
+  defaultValiditySeconds Int?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  community              Community     @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  passes                 Pass[]
+
+  @@unique([communityId, name])
+  @@unique([id, communityId])
+  @@index([communityId])
+}
+
+// Individual off-chain credential issued under a PassDefinition to a
+// community Member. There is intentionally no delete path: issued
+// credentials are retained for audit; revocation is terminal and a
+// replacement credential receives a new id. All community-scoped
+// references use compound foreign keys so cross-community issuance is
+// impossible at the database level.
+model Pass {
+  id               String    @id @default(cuid())
+  communityId      String
+  passDefinitionId String
+  memberId         String
+  issuedByMemberId String
+  state            String    @default("active")
+  issuedAt         DateTime
+  validFrom        DateTime
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  community        Community        @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  passDefinition   PassDefinition   @relation(fields: [passDefinitionId, communityId], references: [id, communityId], onDelete: Cascade)
+  member           Member           @relation("PassHolder", fields: [memberId, communityId], references: [id, communityId], onDelete: Cascade)
+  issuedByMember   Member           @relation("PassIssuer", fields: [issuedByMemberId, communityId], references: [id, communityId], onDelete: Cascade)
+
+  @@unique([id, communityId])
+  @@index([communityId])
+  @@index([memberId])
+  @@index([passDefinitionId])
+  @@index([issuedByMemberId])
 }
 
 model AuthChallenge {

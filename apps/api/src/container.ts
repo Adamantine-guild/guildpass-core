@@ -19,6 +19,11 @@ import { RoleService } from "./modules/administration/role.service.js";
 import { PrismaMemberRepository } from "./infrastructure/database/member.repository.js";
 import { PrismaRoleRepository } from "./infrastructure/database/role.repository.js";
 import { PrismaAdministrationUnitOfWork } from "./infrastructure/database/administration-unit-of-work.js";
+import { PassDefinitionService } from "./modules/passes/pass-definition.service.js";
+import { PassService } from "./modules/passes/pass.service.js";
+import { PrismaPassDefinitionRepository } from "./infrastructure/database/pass-definition.repository.js";
+import { PrismaPassRepository } from "./infrastructure/database/pass.repository.js";
+import { PrismaPassUnitOfWork } from "./infrastructure/database/pass-unit-of-work.js";
 
 /**
  * Application service composition root.
@@ -44,6 +49,8 @@ export interface AppServices {
   communityAccess?: CommunityAccessService;
   members?: MemberService;
   roles?: RoleService;
+  passDefinitions?: PassDefinitionService;
+  passes?: PassService;
 }
 
 export function createServices(
@@ -86,6 +93,19 @@ export function createServices(
       new PrismaRoleRepository(prisma),
       new PrismaMemberRepository(prisma),
       new PrismaAdministrationUnitOfWork(prisma),
+      authorisation
+    ),
+    // Pass lifecycle: definitions and issued off-chain credentials.
+    // Shares the authorisation service; mutations run in Serializable
+    // pass transactions with the community row lock.
+    passDefinitions: new PassDefinitionService(
+      new PrismaPassDefinitionRepository(prisma),
+      new PrismaPassUnitOfWork(prisma),
+      authorisation
+    ),
+    passes: new PassService(
+      new PrismaPassRepository(prisma),
+      new PrismaPassUnitOfWork(prisma),
       authorisation
     )
   };
