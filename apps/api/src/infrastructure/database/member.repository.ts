@@ -233,21 +233,73 @@ export class PrismaMemberRepository implements MemberRepository {
     const required = new Set<string>(EFFECTIVE_ADMIN_PERMISSIONS);
     let count = 0;
     for (const row of rows) {
-      const granted = new Set<string>();
-      for (const assignment of row.roleAssignments) {
-        for (const permission of assignment.roleDefinition.permissions) {
-          granted.add(permission);
-        }
-      }
-      let covers = true;
-      for (const permission of required) {
-        if (!granted.has(permission)) {
-          covers = false;
-          break;
-        }
-      }
-      if (covers) count += 1;
+      if (coversRequired(row.roleAssignments, required)) count += 1;
     }
     return count;
   }
+
+  async countDurableAdministrators(communityId: string): Promise<number> {
+    const rows = await this.prisma.member.findMany({
+      where: {
+        communityId,
+        membership: {
+          is: { state: ACTIVE_MEMBERSHIP_STATE, expiresAt: null }
+        }
+      },
+      select: {
+        roleAssignments: {
+          select: { roleDefinition: { select: { permissions: true } } }
+        }
+      }
+    });
+
+    const required = new Set<string>(EFFECTIVE_ADMIN_PERMISSIONS);
+    let count = 0;
+    for (const row of rows) {
+      if (coversRequired(row.roleAssignments, required)) count += 1;
+    }
+    return count;
+  }
+
+  async getMemberPermissions(
+    communityId: string,
+    memberId: string
+  ): Promise<string[]> {
+    const row = await this.prisma.member.findFirst({
+      where: { id: memberId, communityId },
+      select: {
+        roleAssignments: {
+          select: { roleDefinition: { select: { permissions: true } } }
+        }
+      }
+    });
+    if (!row) {
+      return [];
+    }
+    const granted = new Set<string>();
+    for (const assignment of row.roleAssignments) {
+      for (const permission of assignment.roleDefinition.permissions) {
+        granted.add(permission);
+      }
+    }
+    return [...granted];
+  }
+}
+
+function coversRequired(
+  roleAssignments: { roleDefinition: { permissions: string[] } }[],
+  required: ReadonlySet<string>
+): boolean {
+  const granted = new Set<string>();
+  for (const assignment of roleAssignments) {
+    for (const permission of assignment.roleDefinition.permissions) {
+      granted.add(permission);
+    }
+  }
+  for (const permission of required) {
+    if (!granted.has(permission)) {
+      return false;
+    }
+  }
+  return true;
 }

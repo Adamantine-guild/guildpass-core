@@ -1,7 +1,7 @@
 import { AppError } from "../../errors/app-error.js";
 import { AuthorisationService } from "../authorisation/authorisation.service.js";
 import type { AuthenticatedPrincipal } from "../auth/types.js";
-import type { WalletService } from "../wallets/wallet.service.js";
+import { WalletService } from "../wallets/wallet.service.js";
 import type { MemberRepository } from "./member.repository.js";
 import type { AdministrationUnitOfWork } from "./unit-of-work.js";
 import type { MemberPage, MemberView, Membership } from "./types.js";
@@ -23,15 +23,25 @@ import {
  * identical to a nonexistent community.
  *
  * Mutations run inside ONE Serializable transaction (Administration-
- * UnitOfWork) so the permission check, the write and the
- * last-administrator guard observe a consistent, serialised snapshot.
+ * UnitOfWork). The Community row lock is acquired BEFORE any
+ * security-sensitive read so authorisation, authority-boundary and
+ * administrator-availability checks all observe the same serialised
+ * snapshot; P2034 retries re-run the whole callback with a fresh clock.
+ *
+ * Authority-boundary policy (Phase 06.1):
+ * - An actor may not mutate a membership whose member holds permissions
+ *   exceeding the actor's own — limited managers cannot suspend,
+ *   revoke, expire or otherwise control more privileged members.
+ * - Any mutation that transitions a membership from ineffective to
+ *   effective (suspended/revoked → active, or expired → unexpired)
+ *   RESTORES permissions and is treated as privilege-granting: it
+ *   additionally requires `roles:manage`.
  */
 export class MemberService {
   private readonly now: () => Date;
 
   constructor(
     private readonly members: MemberRepository,
-    private readonly wallets: WalletService,
     private readonly unitOfWork: AdministrationUnitOfWork,
     private readonly authorisation: AuthorisationService,
     options: { now?: () => Date } = {}
@@ -41,11 +51,13 @@ export class MemberService {
 
   /**
    * Administrator-controlled onboarding: introduces a Stellar wallet
-   * to the community with an active Membership. The Wallet record is
+   * to the community with an active Membership. EVERYTHING — wallet
+   * identity resolution, member creation, membership creation and
+   * optional role assignment — runs inside ONE transaction AFTER
+   * authorisation, so an unauthorised request or a failed onboarding
+   * leaves no persistent records of any kind. The Wallet record is
    * find-or-created on the CALLER's network — a Wallet row is an
-   * identity record only and is never proof of authentication. The
-   * wallet owner gains no privileges until they authenticate and hold
-   * an authorised role assignment.
+   * identity record only and is never proof of authentication.
    */
   async onboard(
     principal: AuthenticatedPrincipal,
@@ -55,15 +67,8 @@ export class MemberService {
     const id = requireCommunityId(communityId);
     const parsed = parseOnboardMemberInput(input);
 
-    // Wallet identity resolution happens before the transaction; an
-    // orphaned Wallet row (member creation later failing) is harmless —
-    // Wallets exist independently of membership.
-    const wallet = await this.wallets.ensure(
-      parsed.walletAddress,
-      principal.network
-    );
-
     return this.unitOfWork.run(async (scope) => {
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "members:manage");
       if (!decision.allowed) {
@@ -88,6 +93,14 @@ export class MemberService {
           assertWithinActorAuthority(role.permissions, held);
         }
       }
+
+      // Wallet identity is resolved/created only now — after every
+      // authorisation check — inside the same transaction. A rollback
+      // therefore removes the Wallet row too when it was created here.
+      const wallet = await new WalletService(scope.wallets).ensure(
+        parsed.walletAddress,
+        principal.network
+      );
 
       const member = await scope.members.createWithMembership({
         communityId: id,
@@ -136,8 +149,18 @@ export class MemberService {
   /**
    * Applies a membership lifecycle transition and/or expiry change.
    * Missing Membership records are an error — never silently treated
-   * as active. Transitions that could eliminate the community's last
-   * effective administrator are rejected inside the transaction.
+   * as active.
+   *
+   * Every mutation is guarded by:
+   * - the authority boundary: the member's union of role permissions
+   *   must be a subset of the actor's own (PERMISSION_DENIED);
+   * - the restoration rule: ineffective → effective transitions
+   *   additionally require `roles:manage`;
+   * - the administrator guard: durable/effective administrator counts
+   *   are checked before and after INSIDE the same locked transaction,
+   *   so future expiry assignment, suspension, revocation, permission
+   *   stripping and assignment removal cannot eliminate the community's
+   *   last administrator — including under concurrency.
    */
   async updateMembership(
     principal: AuthenticatedPrincipal,
@@ -148,9 +171,13 @@ export class MemberService {
     const id = requireCommunityId(communityId);
     const mid = requireMemberId(memberId);
     const patch = parseMembershipPatchInput(input);
-    const now = this.now();
 
     return this.unitOfWork.run(async (scope) => {
+      // Fresh clock per transaction attempt — retries never evaluate
+      // expiry against a stale timestamp.
+      const now = this.now();
+      await scope.lockCommunity(id);
+
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "members:manage");
       if (!decision.allowed) {
@@ -176,7 +203,34 @@ export class MemberService {
       const stillEffective =
         nextState === "active" &&
         (nextExpiresAt === null || nextExpiresAt.getTime() > now.getTime());
-      const reducesAccess = wasEffective && !stillEffective;
+      const restoresAccess = !wasEffective && stillEffective;
+
+      // Authority boundary: an actor may not control a member whose
+      // role permissions exceed their own — this covers suspension,
+      // revocation, expiry changes and restoration uniformly.
+      const memberPermissions = await scope.members.getMemberPermissions(
+        id,
+        mid
+      );
+      assertWithinActorAuthority(
+        memberPermissions,
+        new Set(decision.permissions)
+      );
+
+      // Restoration is privilege-granting: re-arming a membership
+      // restores whatever permissions the member's roles currently
+      // confer, so it requires roles:manage in addition to
+      // members:manage. The subset rule above already guarantees the
+      // restored set cannot exceed the actor's own authority.
+      if (restoresAccess) {
+        const roleDecision = await authz.authorize(principal, id, "roles:manage");
+        if (!roleDecision.allowed) {
+          throw new AppError(
+            "PERMISSION_DENIED",
+            "Restoring membership access requires roles:manage authority."
+          );
+        }
+      }
 
       const persist = () =>
         scope.members.updateMembership(id, mid, {
@@ -184,21 +238,17 @@ export class MemberService {
           expiresAt: patch.expiresAt
         });
 
-      if (reducesAccess) {
-        return withAdministratorGuard(scope, id, now, async () => {
-          const updated = await persist();
-          if (!updated) {
-            throw communityNotFound();
-          }
-          return updated;
-        });
-      }
-
-      const updated = await persist();
-      if (!updated) {
-        throw communityNotFound();
-      }
-      return updated;
+      // The administrator guard runs on EVERY membership mutation —
+      // not only access-reducing ones — because assigning a FUTURE
+      // expiry keeps a member effectively active today while
+      // eliminating them as a durable administrator tomorrow.
+      return withAdministratorGuard(scope, id, now, async () => {
+        const updated = await persist();
+        if (!updated) {
+          throw communityNotFound();
+        }
+        return updated;
+      });
     });
   }
 

@@ -28,7 +28,9 @@ function toDomain(row: WalletRow): Wallet {
  * can safely fall back to the concurrently-created row.
  */
 export class PrismaWalletRepository implements WalletRepository {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient | Prisma.TransactionClient
+  ) {}
 
   async findByAddress(address: string, network: string): Promise<Wallet | null> {
     const row = await this.prisma.wallet.findUnique({

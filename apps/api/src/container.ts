@@ -79,7 +79,6 @@ export function createServices(
     // and runs mutations in Serializable administration transactions.
     members: new MemberService(
       new PrismaMemberRepository(prisma),
-      wallets,
       new PrismaAdministrationUnitOfWork(prisma),
       authorisation
     ),

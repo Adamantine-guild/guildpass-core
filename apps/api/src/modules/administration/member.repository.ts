@@ -50,4 +50,28 @@ export interface MemberRepository {
    * Used by the last-administrator guard inside management transactions.
    */
   countEffectiveAdministrators(communityId: string, now: Date): Promise<number>;
+
+  /**
+   * Counts DURABLE administrators in the community: members whose
+   * membership is active with `expiresAt = null` (never expiring) and
+   * whose UNION of role-assignment permissions covers
+   * EFFECTIVE_ADMIN_PERMISSIONS. A durable administrator cannot lose
+   * administrative authority through the passage of time; the
+   * last-administrator guard requires at least one to survive every
+   * supported mutation whenever one existed before it.
+   */
+  countDurableAdministrators(communityId: string): Promise<number>;
+
+  /**
+   * UNION of all permissions granted to the member by their
+   * community-scoped role assignments (across every assigned role,
+   * regardless of current membership state). Returns an empty array
+   * for unknown members. Used for authority-boundary checks: an actor
+   * may not control a member or role whose permissions exceed their
+   * own.
+   */
+  getMemberPermissions(
+    communityId: string,
+    memberId: string
+  ): Promise<string[]>;
 }

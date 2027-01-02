@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { AppError } from "../../errors/app-error.js";
 import type {
   AdministrationTransactionScope,
   AdministrationUnitOfWork
@@ -6,13 +7,23 @@ import type {
 import { PrismaAuthorisationRepository } from "./authorisation.repository.js";
 import { PrismaMemberRepository } from "./member.repository.js";
 import { PrismaRoleRepository } from "./role.repository.js";
+import { PrismaWalletRepository } from "./wallet.repository.js";
 
-const MAX_SERIALIZATION_ATTEMPTS = 3;
+const MAX_SERIALIZATION_ATTEMPTS = 5;
+// Interactive transactions over remote/pooled PostgreSQL can exceed
+// Prisma's 5s default when a Serializable tx waits on the community
+// row lock; give the callback generous bounds instead of surfacing
+// P2028 mid-mutation.
+const TX_MAX_WAIT_MS = 15_000;
+const TX_TIMEOUT_MS = 30_000;
 
-function isSerializationFailure(error: unknown): boolean {
+function isRetryableTransactionError(error: unknown): boolean {
+  // P2034: serialization failure / deadlock. P2028: the interactive
+  // transaction timed out or was closed — the callback's writes were
+  // rolled back, so retrying on a fresh snapshot is safe.
   return (
     error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2034"
+    (error.code === "P2034" || error.code === "P2028")
   );
 }
 
@@ -48,18 +59,31 @@ export class PrismaAdministrationUnitOfWork
               authorisation: new PrismaAuthorisationRepository(tx),
               members: new PrismaMemberRepository(tx),
               roles: new PrismaRoleRepository(tx),
+              wallets: new PrismaWalletRepository(tx),
               lockCommunity: async (communityId: string) => {
                 await tx.$queryRaw`
                   SELECT id FROM "Community" WHERE id = ${communityId} FOR UPDATE
                 `;
               }
             }),
-          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+          {
+            isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+            maxWait: TX_MAX_WAIT_MS,
+            timeout: TX_TIMEOUT_MS
+          }
         );
       } catch (error) {
         lastError = error;
-        if (!isSerializationFailure(error) || attempt === MAX_SERIALIZATION_ATTEMPTS) {
+        if (!isRetryableTransactionError(error)) {
           throw error;
+        }
+        if (attempt === MAX_SERIALIZATION_ATTEMPTS) {
+          // Bounded retries exhausted: surface a retryable conflict
+          // rather than a raw driver error.
+          throw new AppError(
+            "CONFLICT",
+            "The operation conflicted with concurrent modifications. Please retry."
+          );
         }
       }
     }

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { RoleService } from "./role.service.js";
 import { MemberService } from "./member.service.js";
 import { AuthorisationService } from "../authorisation/authorisation.service.js";
-import { WalletService } from "../wallets/wallet.service.js";
 import { AppError } from "../../errors/app-error.js";
 import { COMMUNITY_PERMISSIONS } from "../authorisation/permissions.js";
 import type { AuthenticatedPrincipal } from "../auth/types.js";
@@ -34,14 +33,19 @@ function fixture() {
   const members = new InMemoryMemberRepository();
   const roles = new InMemoryRoleRepository();
   members.linkRoles(roles);
-  const uow = new InlineAdministrationUnitOfWork(authzRepo, members, roles);
+  const walletRepo = new MemoryWalletRepository();
+  const uow = new InlineAdministrationUnitOfWork(
+    authzRepo,
+    members,
+    roles,
+    walletRepo
+  );
   const authorisation = new AuthorisationService(authzRepo);
-  const wallets = new WalletService(new MemoryWalletRepository());
   return {
     authzRepo,
     members,
     roles,
-    memberService: new MemberService(members, wallets, uow, authorisation),
+    memberService: new MemberService(members, uow, authorisation),
     roleService: new RoleService(roles, members, uow, authorisation)
   };
 }
@@ -363,5 +367,95 @@ describe("RoleService — last administrator protection", () => {
       await fx.members.countEffectiveAdministrators(COMMUNITY, new Date()),
       1
     );
+  });
+});
+
+describe("RoleService — destructive authority boundary", () => {
+  /** Seeds a role whose permissions exceed LIMITED_MANAGER's authority. */
+  async function seedPowerfulRole(fx: ReturnType<typeof fixture>) {
+    return fx.roles.create({
+      communityId: COMMUNITY,
+      name: "powerful",
+      description: null,
+      permissions: ["passes:manage", "access:manage"]
+    });
+  }
+
+  it("rejects modifying a more privileged role — even name-only or weakening", async () => {
+    const fx = fixture();
+    grant(fx, LIMITED_MANAGER);
+    const powerful = await seedPowerfulRole(fx);
+    const p = principal();
+
+    // Name-only change is still control of a privileged role.
+    await assert.rejects(
+      fx.roleService.update(p, COMMUNITY, powerful.id, { name: "powerful-2" }),
+      (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+    );
+    // Weakening permissions is equally destructive.
+    await assert.rejects(
+      fx.roleService.update(p, COMMUNITY, powerful.id, {
+        permissions: ["members:read"]
+      }),
+      (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+    );
+    // The role is untouched.
+    const after = await fx.roles.findById(COMMUNITY, powerful.id);
+    assert.equal(after!.name, "powerful");
+    assert.deepEqual(after!.permissions, ["passes:manage", "access:manage"]);
+  });
+
+  it("rejects deleting a more privileged role", async () => {
+    const fx = fixture();
+    grant(fx, LIMITED_MANAGER);
+    const powerful = await seedPowerfulRole(fx);
+    await assert.rejects(
+      fx.roleService.remove(principal(), COMMUNITY, powerful.id),
+      (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+    );
+    assert.ok(await fx.roles.findById(COMMUNITY, powerful.id));
+  });
+
+  it("rejects removing an assignment of a more privileged role", async () => {
+    const fx = fixture();
+    grant(fx, LIMITED_MANAGER);
+    const powerful = await seedPowerfulRole(fx);
+    const member = await fx.members.createWithMembership({
+      communityId: COMMUNITY,
+      walletId: "w-holder"
+    });
+    await fx.roles.assignRole({
+      communityId: COMMUNITY,
+      memberId: member.id,
+      roleDefinitionId: powerful.id
+    });
+    await assert.rejects(
+      fx.roleService.unassign(principal(), COMMUNITY, member.id, powerful.id),
+      (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+    );
+    // Assignment survives.
+    const view = await fx.members.findById(COMMUNITY, member.id);
+    assert.equal(view!.roles.length, 1);
+  });
+
+  it("allows managing roles within the actor's authority", async () => {
+    const fx = fixture();
+    grant(fx, LIMITED_MANAGER);
+    const p = principal();
+    const role = await fx.roleService.create(p, COMMUNITY, {
+      name: "clerk",
+      permissions: ["members:read"]
+    });
+    const member = await fx.members.createWithMembership({
+      communityId: COMMUNITY,
+      walletId: "w-clerk"
+    });
+    await fx.roleService.assign(p, COMMUNITY, member.id, { roleId: role.id });
+    await fx.roleService.update(p, COMMUNITY, role.id, {
+      description: "Updated clerk"
+    });
+    await fx.roleService.unassign(p, COMMUNITY, member.id, role.id);
+    await fx.roleService.remove(p, COMMUNITY, role.id);
+    assert.equal(await fx.roles.findById(COMMUNITY, role.id), null);
   });
 });

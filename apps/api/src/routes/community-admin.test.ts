@@ -67,7 +67,12 @@ function makeApp(): Fixture {
   members.linkWallets(walletRepo);
   const communityRepo = new InMemoryCommunityRepository();
   const authorisation = new AuthorisationService(authzRepo);
-  const uow = new InlineAdministrationUnitOfWork(authzRepo, members, roles);
+  const uow = new InlineAdministrationUnitOfWork(
+    authzRepo,
+    members,
+    roles,
+    walletRepo
+  );
 
   const services: AppServices = {
     community: new CommunityService(communityRepo),
@@ -75,7 +80,7 @@ function makeApp(): Fixture {
     authentication,
     sessions,
     authorisation,
-    members: new MemberService(members, wallets, uow, authorisation),
+    members: new MemberService(members, uow, authorisation),
     roles: new RoleService(roles, members, uow, authorisation)
   };
 

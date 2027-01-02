@@ -1,4 +1,5 @@
 import type { AuthorisationRepository } from "../authorisation/authorisation.repository.js";
+import type { WalletRepository } from "../wallets/wallet.repository.js";
 import type { MemberRepository } from "./member.repository.js";
 import type { RoleRepository } from "./role.repository.js";
 
@@ -20,6 +21,13 @@ export interface AdministrationTransactionScope {
   authorisation: AuthorisationRepository;
   members: MemberRepository;
   roles: RoleRepository;
+  /**
+   * Transaction-scoped wallet identity repository. Member onboarding
+   * resolves/creates the Wallet INSIDE the transaction, after
+   * authorisation — an unauthorised or failed onboarding leaves no
+   * Wallet row behind.
+   */
+  wallets: WalletRepository;
   /**
    * `SELECT ... FOR UPDATE` on the Community row. Serialises all
    * guarded administration mutations for this community.

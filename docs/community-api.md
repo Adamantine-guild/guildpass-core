@@ -168,11 +168,11 @@ Errors: `400`, `401`, `404`, `409 CONFLICT`, `500`.
 - Administrative permissions are the explicit MVP vocabulary persisted
   on the `owner` RoleDefinition — no wildcards, no role-name matching.
 - Ownership cannot be changed through Community metadata updates.
-- **Phase 06 additions**: the last-effective-administrator invariant is
-  now enforced (see below); member onboarding, membership lifecycle,
-  role management and role assignment endpoints exist. Still not
-  implemented: ownership transfer, community deletion, public
-  self-registration, invitation flows.
+- **Phase 06/06.1 additions**: the administrator-availability invariant
+  (effective + durable) is enforced (see below); member onboarding,
+  membership lifecycle, role management and role assignment endpoints
+  exist. Still not implemented: ownership transfer, community
+  deletion, public self-registration, invitation flows.
 
 ---
 
@@ -215,6 +215,16 @@ authentication. The wallet owner gains no privileges until they
 authenticate AND hold an authorised role assignment. There is no public
 join, invitation token, or self-registration.
 
+**Transactional side effects (Phase 06.1)**: wallet resolution/creation,
+Member+Membership creation and role assignment ALL run inside ONE
+Serializable transaction that begins only AFTER the `members:manage`
+(and, with `roleIds`, `roles:manage`) authorisation checks pass. An
+unauthorised request therefore creates **no** Wallet record, and any
+failure — including an unknown `roleIds` entry — rolls back every write,
+leaving zero persistent side effects. Existing Wallet identities are
+reused; concurrent onboarding preserves the `(address, network)` and
+`(community, wallet)` uniqueness constraints.
+
 Optional `roleIds` (max 20, no duplicates) assign same-community roles
 at onboarding — a privilege-granting operation requiring `roles:manage`
 plus the no-escalation rule below. Duplicate `(community, wallet)`
@@ -229,7 +239,7 @@ onboarding returns `409 CONFLICT`.
 | `GET /v1/communities/{cid}/members` | `members:read` | keyset-paginated `MemberPage` |
 | `POST /v1/communities/{cid}/members` | `members:manage` (+`roles:manage` w/ roleIds) | `201` MemberView |
 | `GET /v1/communities/{cid}/members/{mid}` | `members:read` | MemberView or 404 |
-| `PATCH /v1/communities/{cid}/members/{mid}/membership` | `members:manage` | `{state?, expiresAt?}` → Membership |
+| `PATCH /v1/communities/{cid}/members/{mid}/membership` | `members:manage` (+`roles:manage` when restoring access) | `{state?, expiresAt?}` → Membership |
 
 MemberView: `{id, communityId, walletId, createdAt, updatedAt, wallet:
 {id,address,network}, membership: Membership|null, roles: [{id,name}]}`.
@@ -273,11 +283,47 @@ carrying permissions they lack (e.g. `passes:manage`,
 `access:manage`), cannot self-elevate, and cannot launder authority
 through a confederate's assignment. Role **names** grant nothing.
 
-## Last-effective-administrator invariant
+### Membership restoration is privilege-granting
 
-An *effective administrator* is a Member whose Membership is `active`
-and unexpired at check time AND whose **union** of assigned
-RoleDefinition permissions covers `EFFECTIVE_ADMIN_PERMISSIONS`:
+Any membership mutation that moves a Membership from *ineffective* to
+*effective* — `suspended`/`revoked` → `active`, or an expired membership
+extended into the future or cleared to non-expiring — **restores**
+permissions and is treated as a grant: it requires `roles:manage` in
+addition to `members:manage`. Combined `{state, expiresAt}` patches are
+evaluated on the resulting state. Restoration by an actor lacking
+`roles:manage` returns `403 PERMISSION_DENIED`.
+
+### Destructive-authority boundary
+
+An actor may not control members or roles whose permissions exceed
+their own. Concretely, inside the mutation transaction:
+
+- **Membership mutations** (`PATCH .../membership`): the member's
+  UNION of assigned-role permissions must be a subset of the actor's
+  own permissions — otherwise `403 PERMISSION_DENIED`. A limited
+  member-manager therefore cannot suspend, revoke, expire or restore a
+  more privileged member (including the community's administrators).
+- **Role update / delete / assignment removal**: the role's CURRENT
+  `permissions` set must be a subset of the actor's own — a limited
+  role-manager cannot rename, weaken, delete or unassign a more
+  privileged role, even when another administrator remains.
+
+A full administrator (union ⊇ every permission) is unaffected, and
+self-management remains possible subject to the administrator
+invariant below. These checks evaluate the member/role permission set
+exactly as persisted — including any legacy unknown permission strings,
+which fail closed.
+
+## Administrator-availability invariant
+
+Two administrator classes are distinguished:
+
+- **Effective administrator**: Membership `active` AND unexpired at
+  check time AND union of role permissions covers
+  `EFFECTIVE_ADMIN_PERMISSIONS`.
+- **Durable administrator**: same, but with `expiresAt = null` — the
+  membership can never expire, so administrative authority cannot be
+  lost through the passage of time.
 
 ```
 community:read, members:read, members:manage, roles:read, roles:manage
@@ -285,39 +331,53 @@ community:read, members:read, members:manage, roles:read, roles:manage
 
 (`community:update` is deliberately not required — metadata updates are
 not needed to recover administrative control.) The role name `owner`
-is irrelevant; any role combination qualifying counts.
+is irrelevant; any role combination qualifying counts, including
+permissions distributed across multiple roles.
 
-Every operation that could eliminate the final effective administrator
-is rejected with `409 CONFLICT` and rolled back:
+**Policy**: every normally provisioned Community retains ≥1 durable
+administrator; other administrators may hold expiring memberships.
+Every supported mutation is checked inside the transaction:
 
-- suspending / revoking / expiring an administrator's Membership;
-- removing an administrator's qualifying RoleAssignment;
-- deleting a qualifying RoleDefinition (assignments cascade, but the
-  guard runs first);
-- rewriting a role's permissions so it no longer qualifies.
+- if ≥1 durable admin existed before, ≥1 must remain after — this
+  rejects suspending/revoking the final durable admin, assigning it a
+  **future or past** `expiresAt`, stripping qualifying permissions,
+  removing qualifying assignments, or deleting a required role — even
+  when temporary (expiring) administrators remain effective;
+- if no durable admin existed but ≥1 effective admin did, ≥1 effective
+  admin must remain after.
 
-**Concurrency**: all guarded mutations run inside ONE `SERIALIZABLE`
-PostgreSQL transaction (`PrismaAdministrationUnitOfWork`, ≤3 retries on
-P2034). Before mutating, the transaction takes `SELECT ... FOR UPDATE`
-on the Community row, counts effective administrators, performs the
-write, recounts, and aborts iff the count transitions ≥1 → 0. Two admins
-cannot simultaneously strip each other's final authority — their
-transactions serialise on the community lock. Verified by adversarial
-concurrency tests against real PostgreSQL.
+Violations return `409 CONFLICT` and roll back. **Concurrency**: all
+guarded mutations run inside ONE `SERIALIZABLE` PostgreSQL transaction
+(`PrismaAdministrationUnitOfWork`, ≤5 retries on P2034/P2028). The
+Community row lock (`SELECT ... FOR UPDATE`) is acquired BEFORE any
+security-sensitive read — authorisation, authority-boundary and
+administrator checks all observe the same serialised snapshot — and is
+held for the whole mutation. Two admins cannot simultaneously convert
+their memberships to expiring, strip each other's roles, or remove each
+other: their transactions serialise on the community lock. Verified by
+adversarial concurrency tests against real PostgreSQL.
 
-**Legacy violations**: if data already has zero effective admins, the
-guard does not fire (before = 0) — operations proceed but cannot make
-things worse silently, and no administrator is fabricated. Recovery
-requires an authorised operator flow (documented limitation).
+**Legacy violations**: if data already lacks a durable (or effective)
+administrator, the corresponding guard does not fire (before = 0) —
+operations proceed but cannot make things worse silently, and no
+administrator is fabricated. Recovery requires an authorised operator
+flow (documented limitation).
 
 ## Transaction boundaries
 
-- Onboarding: wallet ensure (outside tx) → ONE Serializable tx covering
-  authorisation, optional role checks, Member+Membership insert and
-  role assignments. Any failure rolls back everything.
+- Onboarding: ONE Serializable tx covering the community lock,
+  authorisation, optional role checks, Wallet find-or-create, Member +
+  Membership insert and role assignments. Any failure — including
+  authorisation denial — rolls back every write.
 - Membership updates and all role mutations: ONE Serializable tx each
-  covering authorisation, the write and (where relevant) the
-  last-admin guard.
+  covering the community lock (acquired before security-sensitive
+  reads), authorisation, authority-boundary checks, the write and the
+  administrator guard. The evaluation clock is sampled inside each
+  transaction attempt, so retries never use a stale timestamp.
+- Interactive transactions use `maxWait` 15s / `timeout` 30s (remote
+  pooled PostgreSQL can exceed Prisma's 5s default while waiting on
+  the community lock); P2034 and P2028 are retried ≤5 times, after
+  which a `409 CONFLICT` is returned.
 - Reads (`list`, `getById`) authorise against current persisted state
   outside a transaction — a just-committed revocation is visible on the
   very next request.
@@ -333,7 +393,7 @@ and membership/role changes never reshuffle pages.
 
 | Code | HTTP | Meaning |
 |---|---|---|
-| `PERMISSION_DENIED` | 403 | Privilege-escalation attempt (grant/assign beyond actor authority) |
+| `PERMISSION_DENIED` | 403 | Privilege-escalation attempt (grant/assign beyond actor authority), membership restoration without `roles:manage`, or control of a member/role more privileged than the actor |
 | `CONFLICT` | 409 | Duplicate member/role/assignment, illegal transition, last-admin violation |
 
 All other Phase 05 codes apply unchanged.

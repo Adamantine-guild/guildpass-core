@@ -392,6 +392,24 @@ export class InMemoryMemberRepository implements MemberRepository {
     return record.membership;
   }
 
+  /** UNION of permissions across all of the member's role assignments. */
+  async getMemberPermissions(
+    communityId: string,
+    memberId: string
+  ): Promise<string[]> {
+    const record = this.records.get(memberId);
+    if (!record || record.communityId !== communityId) return [];
+    const granted = new Set<string>();
+    for (const a of this.roleRepo?.assignments.values() ?? []) {
+      if (a.memberId !== record.id || a.communityId !== communityId) continue;
+      for (const p of this.roleRepo!.roles.get(a.roleDefinitionId)
+        ?.permissions ?? []) {
+        granted.add(p);
+      }
+    }
+    return [...granted];
+  }
+
   async countEffectiveAdministrators(
     communityId: string,
     now: Date
@@ -408,14 +426,24 @@ export class InMemoryMemberRepository implements MemberRepository {
       ) {
         continue;
       }
-      const granted = new Set<string>();
-      for (const a of this.roleRepo?.assignments.values() ?? []) {
-        if (a.memberId !== record.id || a.communityId !== communityId) continue;
-        for (const p of this.roleRepo!.roles.get(a.roleDefinitionId)
-          ?.permissions ?? []) {
-          granted.add(p);
-        }
-      }
+      const granted = new Set(
+        await this.getMemberPermissions(communityId, record.id)
+      );
+      if ([...required].every((p) => granted.has(p))) count += 1;
+    }
+    return count;
+  }
+
+  async countDurableAdministrators(communityId: string): Promise<number> {
+    const required = new Set<string>(EFFECTIVE_ADMIN_PERMISSIONS);
+    let count = 0;
+    for (const record of this.records.values()) {
+      if (record.communityId !== communityId) continue;
+      const m = record.membership;
+      if (!m || m.state !== "active" || m.expiresAt !== null) continue;
+      const granted = new Set(
+        await this.getMemberPermissions(communityId, record.id)
+      );
       if ([...required].every((p) => granted.has(p))) count += 1;
     }
     return count;
@@ -589,7 +617,8 @@ export class InlineAdministrationUnitOfWork
   constructor(
     private readonly authorisation: AuthorisationRepository,
     private readonly members: MemberRepository,
-    private readonly roles: RoleRepository
+    private readonly roles: RoleRepository,
+    private readonly wallets: WalletRepository
   ) {}
 
   async run<T>(
@@ -601,6 +630,7 @@ export class InlineAdministrationUnitOfWork
         authorisation: this.authorisation,
         members: this.members,
         roles: this.roles,
+        wallets: this.wallets,
         lockCommunity: async () => {}
       });
     } catch (error) {
@@ -622,6 +652,10 @@ export class InlineAdministrationUnitOfWork
               assignments: structuredClone(this.roles.assignments)
             }
           : null,
+      wallets:
+        this.wallets instanceof MemoryWalletRepository
+          ? structuredClone(this.wallets.rows)
+          : null,
       authz:
         this.authorisation instanceof FakeAuthorisationRepository
           ? structuredClone(this.authorisation.contexts)
@@ -636,6 +670,9 @@ export class InlineAdministrationUnitOfWork
     if (snapshot.roles && this.roles instanceof InMemoryRoleRepository) {
       this.roles.roles = snapshot.roles.roles;
       this.roles.assignments = snapshot.roles.assignments;
+    }
+    if (snapshot.wallets && this.wallets instanceof MemoryWalletRepository) {
+      this.wallets.rows = snapshot.wallets;
     }
     if (snapshot.authz && this.authorisation instanceof FakeAuthorisationRepository) {
       this.authorisation.contexts = snapshot.authz;

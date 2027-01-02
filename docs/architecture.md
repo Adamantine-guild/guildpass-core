@@ -795,22 +795,33 @@ Public response contracts should remain intentional and stable.
   labels only; permissions come exclusively from persisted
   `RoleDefinition.permissions` within the community vocabulary.
 
-Administration-specific rules (Phase 06):
+Administration-specific rules (Phase 06, hardened in 06.1):
 
 - **No escalation**: `roles:manage` holders may only create/update/
   assign permission sets that are a subset of their own currently
   granted permissions — enforced inside the mutation transaction.
-- **Last-effective-administrator invariant**: an effective admin is an
+- **Restoration is granting**: membership mutations that move a
+  membership from ineffective to effective (suspended/revoked →
+  active, or expired → unexpired) additionally require `roles:manage`.
+- **Destructive-authority boundary**: an actor may not control a
+  member (any membership mutation) or a role (update/delete/unassign)
+  whose permission set exceeds their own — `PERMISSION_DENIED`.
+- **Administrator-availability invariant**: an *effective* admin is an
   active, unexpired member whose union of role permissions covers
   `community:read`, `members:read`, `members:manage`, `roles:read`,
-  `roles:manage`. Every mutation that could drop the count to zero
-  (membership suspension/revocation/expiry, assignment removal, role
-  deletion, permission stripping) is rejected inside ONE Serializable
-  transaction that first takes `SELECT ... FOR UPDATE` on the
-  Community row — concurrent admin removals cannot both commit.
+  `roles:manage`; a *durable* admin additionally has `expiresAt =
+  null`. Every mutation is rejected if it would take the community
+  from ≥1 durable admin to 0 (or, for legacy communities with no
+  durable admin, from ≥1 effective admin to 0) — covering suspension,
+  revocation, future AND past expiry assignment, assignment removal,
+  role deletion and permission stripping.
 - All administration mutations share `PrismaAdministrationUnitOfWork`
-  (Serializable, ≤3 retries on P2034); reads authorise against current
-  persisted state with no caching.
+  (Serializable, community row lock acquired before security-sensitive
+  reads, ≤5 retries on P2034/P2028, 15s maxWait / 30s timeout);
+  onboarding resolves the Wallet inside the same transaction after
+  authorisation, so failed or unauthorised onboarding leaves no
+  persistent side effects. Reads authorise against current persisted
+  state with no caching.
 
 Conventions established for reuse by later modules: `/v1` namespace,
 strict request schemas (no unknown fields, no type coercion), ISO 8601

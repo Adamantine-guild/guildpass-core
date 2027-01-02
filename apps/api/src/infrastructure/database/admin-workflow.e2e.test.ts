@@ -4,13 +4,7 @@ import { Keypair, Networks } from "@stellar/stellar-sdk";
 import { PrismaClient } from "@prisma/client";
 import { buildApp } from "../../app.js";
 import { createServices } from "../../container.js";
-import {
-  TEST_E2E_KEYPAIR_A,
-  TEST_E2E_KEYPAIR_B,
-  TEST_E2E_KEYPAIR_C,
-  testAuthConfig,
-  signChallenge
-} from "../../testing/stellar.js";
+import { testAuthConfig, signChallenge } from "../../testing/stellar.js";
 import { applyTestMigrations } from "../../testing/apply-migrations.js";
 import {
   TEST_DATABASE_URL,
@@ -30,6 +24,14 @@ import type { FastifyInstance } from "fastify";
  *   suspension → reactivation → assignment removal → last-admin
  *   protection → C verifies cross-community isolation.
  */
+// Dedicated random-per-process keypairs. The Phase 05 community
+// workflow suite authenticates TEST_E2E_KEYPAIR_A/B on the SAME test
+// database and deletes those wallet rows in its cleanup — sharing
+// them lets a parallel suite invalidate this suite's tokens mid-run.
+const ADMIN_E2E_KEYPAIR_A = Keypair.random();
+const ADMIN_E2E_KEYPAIR_B = Keypair.random();
+const ADMIN_E2E_KEYPAIR_C = Keypair.random();
+
 describePostgresIntegration(
   "Admin workflow — end-to-end (HTTP + PostgreSQL)",
   () => {
@@ -37,9 +39,9 @@ describePostgresIntegration(
     let prisma: PrismaClient;
     const createdCommunityIds: string[] = [];
     const walletAddresses = new Set<string>([
-      TEST_E2E_KEYPAIR_A.publicKey(),
-      TEST_E2E_KEYPAIR_B.publicKey(),
-      TEST_E2E_KEYPAIR_C.publicKey()
+      ADMIN_E2E_KEYPAIR_A.publicKey(),
+      ADMIN_E2E_KEYPAIR_B.publicKey(),
+      ADMIN_E2E_KEYPAIR_C.publicKey()
     ]);
 
     before(async () => {
@@ -115,7 +117,7 @@ describePostgresIntegration(
     it("completes the full administrative workflow", async () => {
       // 1-3. Wallet A authenticates and creates Community A, then
       // verifies its administrative role.
-      const tokenA = await authenticate(TEST_E2E_KEYPAIR_A);
+      const tokenA = await authenticate(ADMIN_E2E_KEYPAIR_A);
       const create = await call(tokenA, "POST", "/v1/communities", {
         name: "Admin E2E Guild",
         slug: `admin-e2e-${Date.now().toString(36)}`
@@ -140,9 +142,9 @@ describePostgresIntegration(
       }
 
       // 4-5. Wallet B authenticates, then A onboards B's wallet.
-      const tokenB = await authenticate(TEST_E2E_KEYPAIR_B);
+      const tokenB = await authenticate(ADMIN_E2E_KEYPAIR_B);
       const onboard = await call(tokenA, "POST", `${base}/members`, {
-        walletAddress: TEST_E2E_KEYPAIR_B.publicKey()
+        walletAddress: ADMIN_E2E_KEYPAIR_B.publicKey()
       });
       assert.equal(onboard.statusCode, 201, onboard.body);
       const memberB = onboard.json() as {
@@ -160,7 +162,7 @@ describePostgresIntegration(
       assert.equal(memberItems.length, 2);
       assert.ok(
         memberItems.some(
-          (m) => m.wallet.address === TEST_E2E_KEYPAIR_B.publicKey()
+          (m) => m.wallet.address === ADMIN_E2E_KEYPAIR_B.publicKey()
         )
       );
 
@@ -191,7 +193,7 @@ describePostgresIntegration(
       const deniedOps: Array<() => ReturnType<typeof call>> = [
         () =>
           call(tokenB, "POST", `${base}/members`, {
-            walletAddress: TEST_E2E_KEYPAIR_C.publicKey()
+            walletAddress: ADMIN_E2E_KEYPAIR_C.publicKey()
           }),
         () =>
           call(tokenB, "POST", `${base}/roles`, {
@@ -316,7 +318,7 @@ describePostgresIntegration(
 
       // 21. Wallet C authenticates and verifies cross-community
       // isolation: no visibility into Community A whatsoever.
-      const tokenC = await authenticate(TEST_E2E_KEYPAIR_C);
+      const tokenC = await authenticate(ADMIN_E2E_KEYPAIR_C);
       for (const [method, url] of [
         ["GET", `${base}/members`],
         ["GET", `${base}/roles`],

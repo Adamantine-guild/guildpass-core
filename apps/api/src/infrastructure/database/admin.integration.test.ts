@@ -67,7 +67,7 @@ describePostgresIntegration(
       );
       memberRepo = new PrismaMemberRepository(prisma);
       const uow = new PrismaAdministrationUnitOfWork(prisma);
-      members = new MemberService(memberRepo, wallets, uow, authorisation);
+      members = new MemberService(memberRepo, uow, authorisation);
       roles = new RoleService(
         new PrismaRoleRepository(prisma),
         memberRepo,
@@ -635,6 +635,369 @@ describePostgresIntegration(
       );
     });
 
+    // --- Phase 06.1 security regressions ---------------------------------
+
+    it("rejects a future expiry on the final durable administrator", async () => {
+      const adminWallet = await newWallet();
+      const community = await newCommunity(adminWallet);
+      const admin = principalFor(adminWallet);
+      const ownerId = await ownerRoleId(community.id);
+      const adminMember = await prisma.member.findFirstOrThrow({
+        where: { communityId: community.id, walletId: adminWallet.id }
+      });
+
+      // Future expiry: still effective today, but no longer durable.
+      await assert.rejects(
+        members.updateMembership(admin, community.id, adminMember.id, {
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString()
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "CONFLICT"
+      );
+      const row = await prisma.membership.findUniqueOrThrow({
+        where: { memberId: adminMember.id }
+      });
+      assert.equal(row.expiresAt, null, "expiry must roll back");
+
+      // With a SECOND durable admin, expiry is permitted.
+      const secondWallet = await newWallet();
+      await onboardWithRole(admin, community.id, secondWallet, ownerId);
+      const updated = await members.updateMembership(
+        admin,
+        community.id,
+        adminMember.id,
+        { expiresAt: new Date(Date.now() + 86_400_000).toISOString() }
+      );
+      assert.ok(updated.expiresAt);
+      assert.equal(await memberRepo.countDurableAdministrators(community.id), 1);
+    });
+
+    it("serialises concurrent conversion of both admins to expiring memberships", async () => {
+      const walletA = await newWallet();
+      const walletB = await newWallet();
+      const community = await newCommunity(walletA);
+      const adminA = principalFor(walletA);
+      const adminB = principalFor(walletB);
+      const ownerId = await ownerRoleId(community.id);
+      await onboardWithRole(adminA, community.id, walletB, ownerId);
+      const memberA = await prisma.member.findFirstOrThrow({
+        where: { communityId: community.id, walletId: walletA.id }
+      });
+      const memberB = await prisma.member.findFirstOrThrow({
+        where: { communityId: community.id, walletId: walletB.id }
+      });
+
+      // Each admin tries to make THEIR OWN membership expiring —
+      // together they would eliminate every durable administrator.
+      const future = new Date(Date.now() + 86_400_000).toISOString();
+      const [rA, rB] = await Promise.allSettled([
+        members.updateMembership(adminA, community.id, memberA.id, {
+          expiresAt: future
+        }),
+        members.updateMembership(adminB, community.id, memberB.id, {
+          expiresAt: future
+        })
+      ]);
+
+      const fulfilled = [rA, rB].filter((r) => r.status === "fulfilled");
+      const rejected = [rA, rB].filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 1, "exactly one expiry may commit");
+      assert.equal(rejected.length, 1);
+      assert.ok(
+        (rejected[0] as PromiseRejectedResult).reason instanceof AppError
+      );
+      assert.ok(
+        (await memberRepo.countDurableAdministrators(community.id)) >= 1,
+        "a durable administrator must remain"
+      );
+    });
+
+    it("serialises concurrent role removal and membership expiration", async () => {
+      const walletA = await newWallet();
+      const walletB = await newWallet();
+      const community = await newCommunity(walletA);
+      const adminA = principalFor(walletA);
+      const ownerId = await ownerRoleId(community.id);
+
+      // B is a durable admin through a SEPARATE admin role so that
+      // unassigning it removes only B's authority.
+      const adminBRole = await roles.create(adminA, community.id, {
+        name: "admin-b",
+        permissions: [
+          "community:read",
+          "members:read",
+          "members:manage",
+          "roles:read",
+          "roles:manage"
+        ]
+      });
+      const memberB = await members.onboard(adminA, community.id, {
+        walletAddress: walletB.address,
+        roleIds: [adminBRole.id]
+      });
+      const memberA = await prisma.member.findFirstOrThrow({
+        where: { communityId: community.id, walletId: walletA.id }
+      });
+
+      // Concurrently: expire A's membership AND strip B's admin role.
+      // Together they would leave zero durable administrators; the
+      // community lock serialises them so at most one commits.
+      const [rExpire, rUnassign] = await Promise.allSettled([
+        members.updateMembership(adminA, community.id, memberA.id, {
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString()
+        }),
+        roles.unassign(adminA, community.id, memberB.id, adminBRole.id)
+      ]);
+
+      const committed = [rExpire, rUnassign].filter(
+        (r) => r.status === "fulfilled"
+      ).length;
+      assert.ok(
+        committed <= 1,
+        "the two operations cannot both eliminate durable admins"
+      );
+      assert.ok(
+        (await memberRepo.countDurableAdministrators(community.id)) >= 1,
+        "a durable administrator must remain"
+      );
+      // At least one durable admin must still be able to act.
+      const survivors = await memberRepo.countEffectiveAdministrators(
+        community.id,
+        new Date()
+      );
+      assert.ok(survivors >= 1);
+    });
+
+    it("rejects stale-privilege writes: concurrent suspension and permission strip", async () => {
+      const walletA = await newWallet();
+      const walletB = await newWallet();
+      const community = await newCommunity(walletA);
+      const adminA = principalFor(walletA);
+      const adminB = principalFor(walletB);
+      const ownerId = await ownerRoleId(community.id);
+      await onboardWithRole(adminA, community.id, walletB, ownerId);
+      const memberB = await prisma.member.findFirstOrThrow({
+        where: { communityId: community.id, walletId: walletB.id }
+      });
+
+      // A suspends B while B strips the shared owner role's
+      // permissions. The strip would eliminate ALL administrators and
+      // must be rejected regardless of interleaving.
+      const [rSuspend, rStrip] = await Promise.allSettled([
+        members.updateMembership(adminA, community.id, memberB.id, {
+          state: "suspended"
+        }),
+        roles.update(adminB, community.id, ownerId, {
+          permissions: ["members:read"]
+        })
+      ]);
+
+      // The strip can never succeed while it is the last admin source.
+      if (rStrip.status === "fulfilled") {
+        // Only permissible if a suspension already removed B — but the
+        // strip still eliminates A, so it must have failed. Assert it
+        // did not.
+        assert.fail("owner role strip must not commit");
+      }
+      assert.ok(rStrip.reason instanceof AppError);
+      const role = await prisma.roleDefinition.findUniqueOrThrow({
+        where: { id: ownerId }
+      });
+      assert.ok(role.permissions.includes("members:manage"));
+      assert.ok(
+        (await memberRepo.countDurableAdministrators(community.id)) >= 1
+      );
+      void rSuspend;
+    });
+
+    it("denies a limited member manager control of privileged members", async () => {
+      const adminWallet = await newWallet();
+      const community = await newCommunity(adminWallet);
+      const admin = principalFor(adminWallet);
+
+      const limitedRole = await roles.create(admin, community.id, {
+        name: "limited-manager",
+        permissions: [
+          "community:read",
+          "members:read",
+          "members:manage",
+          "roles:read",
+          "roles:manage"
+        ]
+      });
+      const mgrWallet = await newWallet();
+      const mgrMember = await members.onboard(admin, community.id, {
+        walletAddress: mgrWallet.address
+      });
+      await roles.assign(admin, community.id, mgrMember.id, {
+        roleId: limitedRole.id
+      });
+      const manager = principalFor(mgrWallet);
+
+      // A privileged member (holds passes:manage).
+      const passRole = await roles.create(admin, community.id, {
+        name: "passholder",
+        permissions: ["passes:manage", "activity:read"]
+      });
+      const targetWallet = await newWallet();
+      const target = await members.onboard(admin, community.id, {
+        walletAddress: targetWallet.address
+      });
+      await roles.assign(admin, community.id, target.id, {
+        roleId: passRole.id
+      });
+
+      // Suspend + reactivate attempts by the limited manager → denied.
+      await assert.rejects(
+        members.updateMembership(manager, community.id, target.id, {
+          state: "suspended"
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      // Admin suspends, then the limited manager tries to reactivate.
+      await members.updateMembership(admin, community.id, target.id, {
+        state: "suspended"
+      });
+      await assert.rejects(
+        members.updateMembership(manager, community.id, target.id, {
+          state: "active"
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      // The limited manager CAN still manage members within authority.
+      const plainWallet = await newWallet();
+      const plain = await members.onboard(admin, community.id, {
+        walletAddress: plainWallet.address
+      });
+      const ok = await members.updateMembership(
+        manager,
+        community.id,
+        plain.id,
+        { state: "suspended" }
+      );
+      assert.equal(ok.state, "suspended");
+    });
+
+    it("denies a limited role manager destructive control of privileged roles", async () => {
+      const adminWallet = await newWallet();
+      const community = await newCommunity(adminWallet);
+      const admin = principalFor(adminWallet);
+
+      const limitedRole = await roles.create(admin, community.id, {
+        name: "limited-roles",
+        permissions: [
+          "community:read",
+          "members:read",
+          "roles:read",
+          "roles:manage"
+        ]
+      });
+      const mgrWallet = await newWallet();
+      const mgrMember = await members.onboard(admin, community.id, {
+        walletAddress: mgrWallet.address
+      });
+      await roles.assign(admin, community.id, mgrMember.id, {
+        roleId: limitedRole.id
+      });
+      const manager = principalFor(mgrWallet);
+
+      // Powerful role exceeding the manager's authority.
+      const powerful = await roles.create(admin, community.id, {
+        name: "powerful",
+        permissions: ["passes:manage", "access:manage"]
+      });
+      const holderWallet = await newWallet();
+      const holder = await members.onboard(admin, community.id, {
+        walletAddress: holderWallet.address
+      });
+      await roles.assign(admin, community.id, holder.id, {
+        roleId: powerful.id
+      });
+
+      // Update (even weakening), delete and unassign → all denied.
+      await assert.rejects(
+        roles.update(manager, community.id, powerful.id, {
+          permissions: ["members:read"]
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      await assert.rejects(
+        roles.update(manager, community.id, powerful.id, { name: "pw-2" }),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      await assert.rejects(
+        roles.remove(manager, community.id, powerful.id),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      await assert.rejects(
+        roles.unassign(manager, community.id, holder.id, powerful.id),
+        (e: unknown) => e instanceof AppError && e.code === "PERMISSION_DENIED"
+      );
+      // Everything is untouched.
+      const role = await prisma.roleDefinition.findUniqueOrThrow({
+        where: { id: powerful.id }
+      });
+      assert.deepEqual(role.permissions, ["passes:manage", "access:manage"]);
+      const assignments = await prisma.roleAssignment.count({
+        where: { roleDefinitionId: powerful.id }
+      });
+      assert.equal(assignments, 1);
+    });
+
+    it("leaves no Wallet or member records for unauthorised or failed onboarding", async () => {
+      const adminWallet = await newWallet();
+      const community = await newCommunity(adminWallet);
+      const admin = principalFor(adminWallet);
+      const outsiderWallet = await newWallet();
+      const outsider = principalFor(outsiderWallet);
+
+      const freshAddress = Keypair.random().publicKey();
+      const walletCountBefore = await prisma.wallet.count();
+
+      // Unauthorised onboarding → 404 and ZERO side effects.
+      await assert.rejects(
+        members.onboard(outsider, community.id, {
+          walletAddress: freshAddress
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "RESOURCE_NOT_FOUND"
+      );
+      assert.equal(await prisma.wallet.count(), walletCountBefore);
+      assert.equal(
+        await prisma.wallet.count({ where: { address: freshAddress } }),
+        0
+      );
+
+      // Failed onboarding (missing role) → also zero side effects,
+      // including no Wallet row for the fresh address.
+      await assert.rejects(
+        members.onboard(admin, community.id, {
+          walletAddress: freshAddress,
+          roleIds: ["role-does-not-exist"]
+        }),
+        (e: unknown) => e instanceof AppError && e.code === "RESOURCE_NOT_FOUND"
+      );
+      assert.equal(
+        await prisma.wallet.count({ where: { address: freshAddress } }),
+        0,
+        "failed onboarding must not leave a Wallet row"
+      );
+      assert.equal(
+        await prisma.member.count({
+          where: { communityId: community.id, wallet: { address: freshAddress } }
+        }),
+        0
+      );
+
+      // Valid authorised onboarding still works afterwards.
+      const member = await members.onboard(admin, community.id, {
+        walletAddress: freshAddress
+      });
+      assert.equal(member.membership?.state, "active");
+      assert.equal(
+        await prisma.wallet.count({ where: { address: freshAddress } }),
+        1
+      );
+    });
+
     it("survives disconnect and reconnect", async () => {
       const wallet = await newWallet();
       const community = await newCommunity(wallet);
@@ -669,7 +1032,7 @@ describePostgresIntegration(
         );
         memberRepo = new PrismaMemberRepository(prisma);
         const uow = new PrismaAdministrationUnitOfWork(prisma);
-        members = new MemberService(memberRepo, wallets, uow, authorisation);
+        members = new MemberService(memberRepo, uow, authorisation);
         roles = new RoleService(
           new PrismaRoleRepository(prisma),
           memberRepo,

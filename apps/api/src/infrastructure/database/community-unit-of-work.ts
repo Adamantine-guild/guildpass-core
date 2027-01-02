@@ -6,13 +6,18 @@ import type {
 import { PrismaAuthorisationRepository } from "./authorisation.repository.js";
 import { PrismaCommunityRepository } from "./community.repository.js";
 
-const MAX_SERIALIZATION_ATTEMPTS = 3;
+const MAX_SERIALIZATION_ATTEMPTS = 5;
+// See administration-unit-of-work.ts: remote/pooled PostgreSQL can
+// exceed Prisma's 5s default interactive-transaction timeout.
+const TX_MAX_WAIT_MS = 15_000;
+const TX_TIMEOUT_MS = 30_000;
 
-function isSerializationFailure(error: unknown): boolean {
-  // Prisma surfaces Postgres serialization failures / deadlocks as P2034.
+function isRetryableTransactionError(error: unknown): boolean {
+  // P2034: serialization failure / deadlock. P2028: transaction
+  // timeout/closure — writes rolled back, retry is safe.
   return (
     error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === "P2034"
+    (error.code === "P2034" || error.code === "P2028")
   );
 }
 
@@ -44,11 +49,15 @@ export class PrismaCommunityUnitOfWork implements CommunityUnitOfWork {
               authorisation: new PrismaAuthorisationRepository(tx),
               communities: new PrismaCommunityRepository(tx)
             }),
-          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+          {
+            isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+            maxWait: TX_MAX_WAIT_MS,
+            timeout: TX_TIMEOUT_MS
+          }
         );
       } catch (error) {
         lastError = error;
-        if (!isSerializationFailure(error) || attempt === MAX_SERIALIZATION_ATTEMPTS) {
+        if (!isRetryableTransactionError(error) || attempt === MAX_SERIALIZATION_ATTEMPTS) {
           throw error;
         }
       }

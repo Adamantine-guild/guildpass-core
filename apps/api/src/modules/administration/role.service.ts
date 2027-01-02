@@ -37,6 +37,12 @@ import {
  *   set must be a subset of the actor's own granted permissions.
  * - Onboarding with initial roles follows the same rule (MemberService).
  *
+ * Destructive-authority policy (Phase 06.1): an actor may not modify,
+ * delete, or remove assignments of a role whose CURRENT permission set
+ * exceeds the actor's own — a limited role manager cannot weaken,
+ * rename, delete or strip a more privileged role. Membership mutations
+ * follow the equivalent member-level boundary (MemberService).
+ *
  * Role names are labels only — they grant nothing by themselves.
  */
 export class RoleService {
@@ -87,6 +93,7 @@ export class RoleService {
     const data = parseCreateRoleInput(input);
 
     return this.unitOfWork.run(async (scope) => {
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "roles:manage");
       if (!decision.allowed) {
@@ -109,9 +116,11 @@ export class RoleService {
     const id = requireCommunityId(communityId);
     const rid = requireRoleId(roleId);
     const patch = parseUpdateRoleInput(input);
-    const now = this.now();
 
     return this.unitOfWork.run(async (scope) => {
+      // Fresh clock per transaction attempt.
+      const now = this.now();
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "roles:manage");
       if (!decision.allowed) {
@@ -121,32 +130,25 @@ export class RoleService {
       if (!role) {
         throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
       }
+      const actorPermissions = new Set(decision.permissions);
+      // Destructive boundary: a role whose current permissions exceed
+      // the actor's cannot be modified at all — not even renamed or
+      // weakened — by a less privileged manager.
+      assertWithinActorAuthority(role.permissions, actorPermissions);
       if (patch.permissions !== undefined) {
-        assertWithinActorAuthority(
-          patch.permissions,
-          new Set(decision.permissions)
-        );
+        assertWithinActorAuthority(patch.permissions, actorPermissions);
       }
 
-      const persist = () => scope.roles.update(id, rid, patch);
-
-      // Permission changes can strip the last effective administrator;
-      // name/description changes cannot affect the invariant.
-      if (patch.permissions !== undefined) {
-        return withAdministratorGuard(scope, id, now, async () => {
-          const updated = await persist();
-          if (!updated) {
-            throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
-          }
-          return updated;
-        });
-      }
-
-      const updated = await persist();
-      if (!updated) {
-        throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
-      }
-      return updated;
+      // The administrator guard runs on every role update: permission
+      // changes can strip the last durable administrator, and the
+      // guard is a no-op for name/description-only changes.
+      return withAdministratorGuard(scope, id, now, async () => {
+        const updated = await scope.roles.update(id, rid, patch);
+        if (!updated) {
+          throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
+        }
+        return updated;
+      });
     });
   }
 
@@ -163,9 +165,10 @@ export class RoleService {
   ): Promise<void> {
     const id = requireCommunityId(communityId);
     const rid = requireRoleId(roleId);
-    const now = this.now();
 
     await this.unitOfWork.run(async (scope) => {
+      const now = this.now();
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "roles:manage");
       if (!decision.allowed) {
@@ -175,6 +178,12 @@ export class RoleService {
       if (!role) {
         throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
       }
+      // Destructive boundary: cannot delete a role whose permissions
+      // exceed the actor's own authority.
+      assertWithinActorAuthority(
+        role.permissions,
+        new Set(decision.permissions)
+      );
       await withAdministratorGuard(scope, id, now, async () => {
         const removed = await scope.roles.remove(id, rid);
         if (!removed) {
@@ -200,6 +209,7 @@ export class RoleService {
     const { roleId } = parseAssignRoleInput(input);
 
     return this.unitOfWork.run(async (scope) => {
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "roles:manage");
       if (!decision.allowed) {
@@ -239,14 +249,25 @@ export class RoleService {
     const id = requireCommunityId(communityId);
     const mid = requireMemberId(memberId);
     const rid = requireRoleId(roleId);
-    const now = this.now();
 
     await this.unitOfWork.run(async (scope) => {
+      const now = this.now();
+      await scope.lockCommunity(id);
       const authz = new AuthorisationService(scope.authorisation);
       const decision = await authz.authorize(principal, id, "roles:manage");
       if (!decision.allowed) {
         throw communityNotFound();
       }
+      const role = await scope.roles.findById(id, rid);
+      if (!role) {
+        throw new AppError("RESOURCE_NOT_FOUND", "Role not found.");
+      }
+      // Destructive boundary: cannot strip an assignment of a role
+      // whose permissions exceed the actor's own authority.
+      assertWithinActorAuthority(
+        role.permissions,
+        new Set(decision.permissions)
+      );
       await withAdministratorGuard(scope, id, now, async () => {
         const removed = await scope.roles.unassignRole(id, mid, rid);
         if (!removed) {
