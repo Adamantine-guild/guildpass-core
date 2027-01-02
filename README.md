@@ -264,6 +264,12 @@ pagination, ownership invariants and rate-limit caveats — is documented
 in [`docs/community-api.md`](docs/community-api.md), and the
 machine-readable OpenAPI document is served at `GET /openapi.json`.
 
+The Phase 07 **Pass lifecycle** adds community-scoped PassDefinitions
+and issued off-chain Passes — issuance, suspension/resumption,
+terminal revocation, derived validity (including membership
+interaction) and holder self-service at `/v1/me/passes`. See
+[`docs/pass-api.md`](docs/pass-api.md).
+
 ## Implemented operations (internal services)
 
 `CommunityService` (`apps/api/src/modules/communities/`) supports:

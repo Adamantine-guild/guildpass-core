@@ -29,6 +29,19 @@ import type {
   RoleAssignment,
   RoleDefinition
 } from "../modules/administration/types.js";
+import type { PassDefinitionRepository } from "../modules/passes/pass-definition.repository.js";
+import type { PassRepository } from "../modules/passes/pass.repository.js";
+import type {
+  Pass,
+  PassDefinition,
+  PassRecordPage,
+  PassState,
+  PassWithHolder
+} from "../modules/passes/types.js";
+import type {
+  PassTransactionScope,
+  PassUnitOfWork
+} from "../modules/passes/unit-of-work.js";
 import { EFFECTIVE_ADMIN_PERMISSIONS } from "../modules/authorisation/permissions.js";
 import { encodeCommunityCursor } from "../modules/communities/pagination.js";
 
@@ -673,6 +686,338 @@ export class InlineAdministrationUnitOfWork
     }
     if (snapshot.wallets && this.wallets instanceof MemoryWalletRepository) {
       this.wallets.rows = snapshot.wallets;
+    }
+    if (snapshot.authz && this.authorisation instanceof FakeAuthorisationRepository) {
+      this.authorisation.contexts = snapshot.authz;
+    }
+  }
+}
+
+// --- Pass fakes ---------------------------------------------------------------
+
+/** In-memory PassDefinitionRepository with real uniqueness semantics. */
+export class InMemoryPassDefinitionRepository
+  implements PassDefinitionRepository
+{
+  definitions = new Map<string, PassDefinition>();
+  private seq = 0;
+
+  async create(input: {
+    communityId: string;
+    name: string;
+    description: string | null;
+    defaultValiditySeconds: number | null;
+  }): Promise<PassDefinition> {
+    if (
+      [...this.definitions.values()].some(
+        (d) => d.communityId === input.communityId && d.name === input.name
+      )
+    ) {
+      throw new AppError(
+        "CONFLICT",
+        "A pass definition with this name already exists in the community."
+      );
+    }
+    this.seq += 1;
+    const now = new Date(Date.UTC(2026, 0, 1) + this.seq * 1000);
+    const definition: PassDefinition = {
+      id: `pass-def-${this.seq}`,
+      communityId: input.communityId,
+      name: input.name,
+      description: input.description,
+      state: "active",
+      defaultValiditySeconds: input.defaultValiditySeconds,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.definitions.set(definition.id, definition);
+    return definition;
+  }
+
+  async findById(communityId: string, definitionId: string) {
+    const d = this.definitions.get(definitionId);
+    return d && d.communityId === communityId ? d : null;
+  }
+
+  async list(
+    communityId: string,
+    query: { cursor: AdminCursor | null; limit: number }
+  ) {
+    let items = [...this.definitions.values()]
+      .filter((d) => d.communityId === communityId)
+      .sort(
+        (a, b) =>
+          a.createdAt.getTime() - b.createdAt.getTime() ||
+          a.id.localeCompare(b.id)
+      );
+    if (query.cursor) {
+      items = items.filter(
+        (d) =>
+          d.createdAt.getTime() > query.cursor!.createdAt.getTime() ||
+          (d.createdAt.getTime() === query.cursor!.createdAt.getTime() &&
+            d.id > query.cursor!.id)
+      );
+    }
+    const hasMore = items.length > query.limit;
+    const page = hasMore ? items.slice(0, query.limit) : items;
+    const last = page[page.length - 1];
+    return {
+      items: page,
+      nextCursor:
+        hasMore && last
+          ? encodeCommunityCursor({
+              createdAt: last.createdAt,
+              id: last.id
+            })
+          : null
+    };
+  }
+
+  async update(
+    communityId: string,
+    definitionId: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      state?: "active" | "inactive";
+      defaultValiditySeconds?: number | null;
+    }
+  ) {
+    const d = this.definitions.get(definitionId);
+    if (!d || d.communityId !== communityId) return null;
+    if (patch.name !== undefined) {
+      const clash = [...this.definitions.values()].some(
+        (o) =>
+          o.communityId === communityId &&
+          o.name === patch.name &&
+          o.id !== definitionId
+      );
+      if (clash) {
+        throw new AppError(
+          "CONFLICT",
+          "A pass definition with this name already exists in the community."
+        );
+      }
+      d.name = patch.name;
+    }
+    if (patch.description !== undefined) d.description = patch.description;
+    if (patch.state !== undefined) d.state = patch.state;
+    if (patch.defaultValiditySeconds !== undefined) {
+      d.defaultValiditySeconds = patch.defaultValiditySeconds;
+    }
+    d.updatedAt = new Date();
+    return d;
+  }
+}
+
+/**
+ * In-memory PassRepository. Holder membership is resolved lazily from
+ * the linked InMemoryMemberRepository; wallet scoping resolves through
+ * the member's walletId.
+ */
+export class InMemoryPassRepository implements PassRepository {
+  passes = new Map<string, Pass>();
+  memberRepo: InMemoryMemberRepository | null = null;
+  private seq = 0;
+
+  linkMembers(members: InMemoryMemberRepository) {
+    this.memberRepo = members;
+  }
+
+  private holderMembership(memberId: string, communityId: string) {
+    const record = this.memberRepo?.records.get(memberId);
+    if (!record || record.communityId !== communityId) return null;
+    return record.membership;
+  }
+
+  private withHolder(pass: Pass): PassWithHolder {
+    return {
+      ...pass,
+      holderMembership: this.holderMembership(pass.memberId, pass.communityId)
+    };
+  }
+
+  private page(
+    items: Pass[],
+    query: { cursor: AdminCursor | null; limit: number }
+  ): PassRecordPage {
+    let sorted = [...items].sort(
+      (a, b) =>
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        a.id.localeCompare(b.id)
+    );
+    if (query.cursor) {
+      sorted = sorted.filter(
+        (p) =>
+          p.createdAt.getTime() > query.cursor!.createdAt.getTime() ||
+          (p.createdAt.getTime() === query.cursor!.createdAt.getTime() &&
+            p.id > query.cursor!.id)
+      );
+    }
+    const hasMore = sorted.length > query.limit;
+    const slice = hasMore ? sorted.slice(0, query.limit) : sorted;
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map((p) => this.withHolder(p)),
+      nextCursor:
+        hasMore && last
+          ? encodeCommunityCursor({
+              createdAt: last.createdAt,
+              id: last.id
+            })
+          : null
+    };
+  }
+
+  async create(input: {
+    communityId: string;
+    passDefinitionId: string;
+    memberId: string;
+    issuedByMemberId: string;
+    state: PassState;
+    issuedAt: Date;
+    validFrom: Date;
+    expiresAt: Date | null;
+    revokedAt: Date | null;
+  }): Promise<Pass> {
+    this.seq += 1;
+    const now = new Date(Date.UTC(2026, 0, 1) + this.seq * 1000);
+    const pass: Pass = {
+      id: `pass-${this.seq}`,
+      ...input,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.passes.set(pass.id, pass);
+    return pass;
+  }
+
+  async findById(communityId: string, passId: string) {
+    const pass = this.passes.get(passId);
+    if (!pass || pass.communityId !== communityId) return null;
+    return this.withHolder(pass);
+  }
+
+  async list(
+    communityId: string,
+    query: {
+      cursor: AdminCursor | null;
+      limit: number;
+      memberId?: string;
+      passDefinitionId?: string;
+      state?: PassState;
+    }
+  ): Promise<PassRecordPage> {
+    const items = [...this.passes.values()].filter(
+      (p) =>
+        p.communityId === communityId &&
+        (query.memberId === undefined || p.memberId === query.memberId) &&
+        (query.passDefinitionId === undefined ||
+          p.passDefinitionId === query.passDefinitionId) &&
+        (query.state === undefined || p.state === query.state)
+    );
+    return this.page(items, query);
+  }
+
+  async listByWallet(
+    walletId: string,
+    query: { cursor: AdminCursor | null; limit: number }
+  ): Promise<PassRecordPage> {
+    const items = [...this.passes.values()].filter((p) => {
+      const record = this.memberRepo?.records.get(p.memberId);
+      return record?.walletId === walletId;
+    });
+    return this.page(items, query);
+  }
+
+  async findLiveDuplicate(
+    communityId: string,
+    memberId: string,
+    passDefinitionId: string,
+    now: Date
+  ) {
+    return (
+      [...this.passes.values()].find(
+        (p) =>
+          p.communityId === communityId &&
+          p.memberId === memberId &&
+          p.passDefinitionId === passDefinitionId &&
+          p.state !== "revoked" &&
+          (p.expiresAt === null || p.expiresAt.getTime() > now.getTime())
+      ) ?? null
+    );
+  }
+
+  async updateState(
+    communityId: string,
+    passId: string,
+    patch: { state: PassState; revokedAt?: Date | null }
+  ) {
+    const pass = this.passes.get(passId);
+    if (!pass || pass.communityId !== communityId) return null;
+    pass.state = patch.state;
+    if (patch.revokedAt !== undefined) {
+      pass.revokedAt = patch.revokedAt;
+    }
+    pass.updatedAt = new Date();
+    return this.withHolder(pass);
+  }
+}
+
+/**
+ * Runs pass callbacks against in-memory repositories with the same
+ * snapshot/rollback semantics as InlineAdministrationUnitOfWork.
+ */
+export class InlinePassUnitOfWork implements PassUnitOfWork {
+  constructor(
+    private readonly authorisation: AuthorisationRepository,
+    private readonly members: MemberRepository,
+    private readonly passDefinitions: PassDefinitionRepository,
+    private readonly passes: PassRepository
+  ) {}
+
+  async run<T>(work: (scope: PassTransactionScope) => Promise<T>): Promise<T> {
+    const snapshot = this.snapshot();
+    try {
+      return await work({
+        authorisation: this.authorisation,
+        members: this.members,
+        passDefinitions: this.passDefinitions,
+        passes: this.passes,
+        lockCommunity: async () => {}
+      });
+    } catch (error) {
+      this.restore(snapshot);
+      throw error;
+    }
+  }
+
+  private snapshot() {
+    return {
+      definitions:
+        this.passDefinitions instanceof InMemoryPassDefinitionRepository
+          ? structuredClone(this.passDefinitions.definitions)
+          : null,
+      passes:
+        this.passes instanceof InMemoryPassRepository
+          ? structuredClone(this.passes.passes)
+          : null,
+      authz:
+        this.authorisation instanceof FakeAuthorisationRepository
+          ? structuredClone(this.authorisation.contexts)
+          : null
+    };
+  }
+
+  private restore(snapshot: ReturnType<InlinePassUnitOfWork["snapshot"]>) {
+    if (
+      snapshot.definitions &&
+      this.passDefinitions instanceof InMemoryPassDefinitionRepository
+    ) {
+      this.passDefinitions.definitions = snapshot.definitions;
+    }
+    if (snapshot.passes && this.passes instanceof InMemoryPassRepository) {
+      this.passes.passes = snapshot.passes;
     }
     if (snapshot.authz && this.authorisation instanceof FakeAuthorisationRepository) {
       this.authorisation.contexts = snapshot.authz;

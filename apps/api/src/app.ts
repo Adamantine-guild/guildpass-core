@@ -12,6 +12,7 @@ import { healthRoutes } from "./routes/health.js";
 import { authRoutes } from "./routes/auth.js";
 import { communityRoutes } from "./routes/communities.js";
 import { communityAdminRoutes } from "./routes/community-admin.js";
+import { passRoutes } from "./routes/passes.js";
 import type { RateLimiter } from "@guildpass/rate-limit";
 import { prisma } from "./infrastructure/database/client.js";
 import { createServices } from "./container.js";
@@ -138,6 +139,20 @@ export function buildApp(options: BuildAppOptions = {}) {
     app.register(communityAdminRoutes, {
       members: services.members,
       roles: services.roles,
+      sessions: services.sessions
+    });
+  }
+
+  // Pass lifecycle API (definitions, issued passes, holder
+  // self-service): same auth + service composition requirement.
+  if (
+    services.sessions &&
+    services.passDefinitions &&
+    services.passes
+  ) {
+    app.register(passRoutes, {
+      passDefinitions: services.passDefinitions,
+      passes: services.passes,
       sessions: services.sessions
     });
   }
