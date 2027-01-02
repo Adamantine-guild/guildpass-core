@@ -15,6 +15,22 @@ import type {
   AuthorisationRepository,
   CommunityAccessContext
 } from "../modules/authorisation/authorisation.repository.js";
+import type { MemberRepository } from "../modules/administration/member.repository.js";
+import type { RoleRepository } from "../modules/administration/role.repository.js";
+import type {
+  AdministrationTransactionScope,
+  AdministrationUnitOfWork
+} from "../modules/administration/unit-of-work.js";
+import type {
+  AdminCursor,
+  MemberView,
+  Membership,
+  MembershipState,
+  RoleAssignment,
+  RoleDefinition
+} from "../modules/administration/types.js";
+import { EFFECTIVE_ADMIN_PERMISSIONS } from "../modules/authorisation/permissions.js";
+import { encodeCommunityCursor } from "../modules/communities/pagination.js";
 
 /**
  * In-memory fakes for HTTP-layer tests. They verify transport behaviour
@@ -214,5 +230,452 @@ export class InlineUnitOfWork implements CommunityUnitOfWork {
       authorisation: this.authorisation,
       communities: this.communities
     });
+  }
+}
+
+// --- Administration fakes ---------------------------------------------------
+
+interface FakeMemberRecord {
+  id: string;
+  communityId: string;
+  walletId: string;
+  createdAt: Date;
+  updatedAt: Date;
+  wallet: { id: string; address: string; network: string };
+  membership: Membership | null;
+}
+
+/**
+ * In-memory MemberRepository. Role assignments live in the paired
+ * InMemoryRoleRepository; member views resolve them lazily via a
+ * back-reference installed by `linkRoles`.
+ */
+export class InMemoryMemberRepository implements MemberRepository {
+  records = new Map<string, FakeMemberRecord>();
+  roleRepo: InMemoryRoleRepository | null = null;
+  walletRepo: MemoryWalletRepository | null = null;
+  private seq = 0;
+
+  linkRoles(roles: InMemoryRoleRepository) {
+    this.roleRepo = roles;
+  }
+
+  linkWallets(wallets: MemoryWalletRepository) {
+    this.walletRepo = wallets;
+  }
+
+  private view(record: FakeMemberRecord): MemberView {
+    const assignments = this.roleRepo
+      ? [...this.roleRepo.assignments.values()].filter(
+          (a) =>
+            a.memberId === record.id && a.communityId === record.communityId
+        )
+      : [];
+    const walletRow = this.walletRepo
+      ? [...this.walletRepo.rows.values()].find((w) => w.id === record.walletId)
+      : null;
+    return {
+      id: record.id,
+      communityId: record.communityId,
+      walletId: record.walletId,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      wallet: walletRow
+        ? { id: walletRow.id, address: walletRow.address, network: walletRow.network }
+        : record.wallet,
+      membership: record.membership,
+      roles: assignments.map((a) => {
+        const role = this.roleRepo!.roles.get(a.roleDefinitionId);
+        return { id: a.roleDefinitionId, name: role?.name ?? "?" };
+      })
+    };
+  }
+
+  async createWithMembership(input: {
+    communityId: string;
+    walletId: string;
+    expiresAt?: Date | null;
+  }): Promise<MemberView> {
+    if (
+      [...this.records.values()].some(
+        (r) =>
+          r.communityId === input.communityId && r.walletId === input.walletId
+      )
+    ) {
+      throw new AppError(
+        "CONFLICT",
+        "This wallet is already a member of the community."
+      );
+    }
+    const now = new Date(Date.UTC(2026, 0, 1) + this.seq * 1000);
+    this.seq += 1;
+    const record: FakeMemberRecord = {
+      id: `member-${this.seq}`,
+      communityId: input.communityId,
+      walletId: input.walletId,
+      createdAt: now,
+      updatedAt: now,
+      wallet: {
+        id: input.walletId,
+        address: `addr-${input.walletId}`,
+        network: "testnet"
+      },
+      membership: {
+        id: `membership-${this.seq}`,
+        memberId: `member-${this.seq}`,
+        state: "active",
+        expiresAt: input.expiresAt ?? null,
+        createdAt: now,
+        updatedAt: now
+      }
+    };
+    this.records.set(record.id, record);
+    return this.view(record);
+  }
+
+  async findById(communityId: string, memberId: string) {
+    const record = this.records.get(memberId);
+    if (!record || record.communityId !== communityId) return null;
+    return this.view(record);
+  }
+
+  async list(
+    communityId: string,
+    query: { cursor: AdminCursor | null; limit: number }
+  ) {
+    let items = [...this.records.values()]
+      .filter((r) => r.communityId === communityId)
+      .sort(
+        (a, b) =>
+          a.createdAt.getTime() - b.createdAt.getTime() ||
+          a.id.localeCompare(b.id)
+      );
+    if (query.cursor) {
+      items = items.filter(
+        (r) =>
+          r.createdAt.getTime() > query.cursor!.createdAt.getTime() ||
+          (r.createdAt.getTime() === query.cursor!.createdAt.getTime() &&
+            r.id > query.cursor!.id)
+      );
+    }
+    const hasMore = items.length > query.limit;
+    const page = hasMore ? items.slice(0, query.limit) : items;
+    const last = page[page.length - 1];
+    return {
+      items: page.map((r) => this.view(r)),
+      nextCursor:
+        hasMore && last
+          ? encodeCommunityCursor({
+              createdAt: last.createdAt,
+              id: last.id
+            })
+          : null
+    };
+  }
+
+  async updateMembership(
+    communityId: string,
+    memberId: string,
+    patch: { state?: MembershipState; expiresAt?: Date | null }
+  ): Promise<Membership | null> {
+    const record = this.records.get(memberId);
+    if (!record || record.communityId !== communityId || !record.membership) {
+      return null;
+    }
+    if (patch.state !== undefined) {
+      record.membership.state = patch.state;
+    }
+    if (patch.expiresAt !== undefined) {
+      record.membership.expiresAt = patch.expiresAt;
+    }
+    record.membership.updatedAt = new Date();
+    return record.membership;
+  }
+
+  /** UNION of permissions across all of the member's role assignments. */
+  async getMemberPermissions(
+    communityId: string,
+    memberId: string
+  ): Promise<string[]> {
+    const record = this.records.get(memberId);
+    if (!record || record.communityId !== communityId) return [];
+    const granted = new Set<string>();
+    for (const a of this.roleRepo?.assignments.values() ?? []) {
+      if (a.memberId !== record.id || a.communityId !== communityId) continue;
+      for (const p of this.roleRepo!.roles.get(a.roleDefinitionId)
+        ?.permissions ?? []) {
+        granted.add(p);
+      }
+    }
+    return [...granted];
+  }
+
+  async countEffectiveAdministrators(
+    communityId: string,
+    now: Date
+  ): Promise<number> {
+    const required = new Set<string>(EFFECTIVE_ADMIN_PERMISSIONS);
+    let count = 0;
+    for (const record of this.records.values()) {
+      if (record.communityId !== communityId) continue;
+      const m = record.membership;
+      if (
+        !m ||
+        m.state !== "active" ||
+        (m.expiresAt !== null && m.expiresAt.getTime() <= now.getTime())
+      ) {
+        continue;
+      }
+      const granted = new Set(
+        await this.getMemberPermissions(communityId, record.id)
+      );
+      if ([...required].every((p) => granted.has(p))) count += 1;
+    }
+    return count;
+  }
+
+  async countDurableAdministrators(communityId: string): Promise<number> {
+    const required = new Set<string>(EFFECTIVE_ADMIN_PERMISSIONS);
+    let count = 0;
+    for (const record of this.records.values()) {
+      if (record.communityId !== communityId) continue;
+      const m = record.membership;
+      if (!m || m.state !== "active" || m.expiresAt !== null) continue;
+      const granted = new Set(
+        await this.getMemberPermissions(communityId, record.id)
+      );
+      if ([...required].every((p) => granted.has(p))) count += 1;
+    }
+    return count;
+  }
+}
+
+/** In-memory RoleRepository with real uniqueness semantics. */
+export class InMemoryRoleRepository implements RoleRepository {
+  roles = new Map<string, RoleDefinition>();
+  assignments = new Map<string, RoleAssignment>();
+  private seq = 0;
+
+  private key(communityId: string, name: string) {
+    return `${communityId}:${name}`;
+  }
+
+  async create(input: {
+    communityId: string;
+    name: string;
+    description: string | null;
+    permissions: string[];
+  }): Promise<RoleDefinition> {
+    if (
+      [...this.roles.values()].some(
+        (r) => r.communityId === input.communityId && r.name === input.name
+      )
+    ) {
+      throw new AppError(
+        "CONFLICT",
+        "A role with this name already exists in the community."
+      );
+    }
+    this.seq += 1;
+    const now = new Date(Date.UTC(2026, 0, 1) + this.seq * 1000);
+    const role: RoleDefinition = {
+      id: `role-${this.seq}`,
+      communityId: input.communityId,
+      name: input.name,
+      description: input.description,
+      permissions: [...input.permissions],
+      createdAt: now,
+      updatedAt: now
+    };
+    this.roles.set(role.id, role);
+    return role;
+  }
+
+  async findById(communityId: string, roleId: string) {
+    const role = this.roles.get(roleId);
+    return role && role.communityId === communityId ? role : null;
+  }
+
+  async list(
+    communityId: string,
+    query: { cursor: AdminCursor | null; limit: number }
+  ) {
+    let items = [...this.roles.values()]
+      .filter((r) => r.communityId === communityId)
+      .sort(
+        (a, b) =>
+          a.createdAt.getTime() - b.createdAt.getTime() ||
+          a.id.localeCompare(b.id)
+      );
+    if (query.cursor) {
+      items = items.filter(
+        (r) =>
+          r.createdAt.getTime() > query.cursor!.createdAt.getTime() ||
+          (r.createdAt.getTime() === query.cursor!.createdAt.getTime() &&
+            r.id > query.cursor!.id)
+      );
+    }
+    const hasMore = items.length > query.limit;
+    const page = hasMore ? items.slice(0, query.limit) : items;
+    const last = page[page.length - 1];
+    return {
+      items: page,
+      nextCursor:
+        hasMore && last
+          ? encodeCommunityCursor({
+              createdAt: last.createdAt,
+              id: last.id
+            })
+          : null
+    };
+  }
+
+  async update(
+    communityId: string,
+    roleId: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      permissions?: string[];
+    }
+  ) {
+    const role = this.roles.get(roleId);
+    if (!role || role.communityId !== communityId) return null;
+    if (patch.name !== undefined) {
+      const key = this.key(communityId, patch.name);
+      const existing = [...this.roles.values()].find(
+        (r) => this.key(r.communityId, r.name) === key && r.id !== roleId
+      );
+      if (existing) {
+        throw new AppError(
+          "CONFLICT",
+          "A role with this name already exists in the community."
+        );
+      }
+      role.name = patch.name;
+    }
+    if (patch.description !== undefined) role.description = patch.description;
+    if (patch.permissions !== undefined) role.permissions = [...patch.permissions];
+    role.updatedAt = new Date();
+    return role;
+  }
+
+  async remove(communityId: string, roleId: string) {
+    const role = this.roles.get(roleId);
+    if (!role || role.communityId !== communityId) return false;
+    this.roles.delete(roleId);
+    for (const [key, a] of this.assignments) {
+      if (a.roleDefinitionId === roleId) this.assignments.delete(key);
+    }
+    return true;
+  }
+
+  async assignRole(input: {
+    communityId: string;
+    memberId: string;
+    roleDefinitionId: string;
+  }): Promise<RoleAssignment> {
+    const pairKey = `${input.memberId}:${input.roleDefinitionId}`;
+    if (this.assignments.has(pairKey)) {
+      throw new AppError("CONFLICT", "This role is already assigned to the member.");
+    }
+    this.seq += 1;
+    const now = new Date(Date.UTC(2026, 0, 1) + this.seq * 1000);
+    const assignment: RoleAssignment = {
+      id: `assignment-${this.seq}`,
+      memberId: input.memberId,
+      roleDefinitionId: input.roleDefinitionId,
+      communityId: input.communityId,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.assignments.set(pairKey, assignment);
+    return assignment;
+  }
+
+  async unassignRole(
+    communityId: string,
+    memberId: string,
+    roleDefinitionId: string
+  ) {
+    const pairKey = `${memberId}:${roleDefinitionId}`;
+    const assignment = this.assignments.get(pairKey);
+    if (!assignment || assignment.communityId !== communityId) return false;
+    this.assignments.delete(pairKey);
+    return true;
+  }
+}
+
+/**
+ * Runs administration callbacks against in-memory repositories.
+ * Snapshots and restores repository state on failure so rejected
+ * transactions roll back like a real database transaction.
+ */
+export class InlineAdministrationUnitOfWork
+  implements AdministrationUnitOfWork
+{
+  constructor(
+    private readonly authorisation: AuthorisationRepository,
+    private readonly members: MemberRepository,
+    private readonly roles: RoleRepository,
+    private readonly wallets: WalletRepository
+  ) {}
+
+  async run<T>(
+    work: (scope: AdministrationTransactionScope) => Promise<T>
+  ): Promise<T> {
+    const snapshot = this.snapshot();
+    try {
+      return await work({
+        authorisation: this.authorisation,
+        members: this.members,
+        roles: this.roles,
+        wallets: this.wallets,
+        lockCommunity: async () => {}
+      });
+    } catch (error) {
+      this.restore(snapshot);
+      throw error;
+    }
+  }
+
+  private snapshot() {
+    return {
+      members:
+        this.members instanceof InMemoryMemberRepository
+          ? structuredClone(this.members.records)
+          : null,
+      roles:
+        this.roles instanceof InMemoryRoleRepository
+          ? {
+              roles: structuredClone(this.roles.roles),
+              assignments: structuredClone(this.roles.assignments)
+            }
+          : null,
+      wallets:
+        this.wallets instanceof MemoryWalletRepository
+          ? structuredClone(this.wallets.rows)
+          : null,
+      authz:
+        this.authorisation instanceof FakeAuthorisationRepository
+          ? structuredClone(this.authorisation.contexts)
+          : null
+    };
+  }
+
+  private restore(snapshot: ReturnType<InlineAdministrationUnitOfWork["snapshot"]>) {
+    if (snapshot.members && this.members instanceof InMemoryMemberRepository) {
+      this.members.records = snapshot.members;
+    }
+    if (snapshot.roles && this.roles instanceof InMemoryRoleRepository) {
+      this.roles.roles = snapshot.roles.roles;
+      this.roles.assignments = snapshot.roles.assignments;
+    }
+    if (snapshot.wallets && this.wallets instanceof MemoryWalletRepository) {
+      this.wallets.rows = snapshot.wallets;
+    }
+    if (snapshot.authz && this.authorisation instanceof FakeAuthorisationRepository) {
+      this.authorisation.contexts = snapshot.authz;
+    }
   }
 }

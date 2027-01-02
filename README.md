@@ -125,7 +125,9 @@ What exists today, verified against the repository:
 - a Fastify API (`apps/api`) exposing operational endpoints
   (`GET /health`, `GET /ready`), SEP-10 wallet authentication
   (`GET/POST /auth`, `GET /auth/me`) and the versioned Community HTTP
-  API (`/v1/communities` — create, authorised list/get/update);
+  API (`/v1/communities` — create, authorised list/get/update plus the
+  Phase 06 administration surface: members, memberships, roles and role
+  assignments);
 - a consistent application error contract and central Fastify error
   handler, plus a generated OpenAPI contract at `GET /openapi.json`;
 - the **Community domain** implemented as application services:
@@ -134,6 +136,13 @@ What exists today, verified against the repository:
   pagination, update), atomic ownership bootstrap
   (`CommunityCreationService`) and authorised access
   (`CommunityAccessService`) — exposed over `/v1/communities`;
+- the **administration domain** (`modules/administration/`):
+  `MemberService` (administrator-controlled onboarding, member
+  list/get, membership lifecycle transitions), `RoleService` (role
+  CRUD, assignment/unassignment) with a strict membership FSM, the
+  no-escalation privilege-granting rule and transactional
+  last-effective-administrator protection — exposed under
+  `/v1/communities/{id}/{members,roles}`;
 - SEP-10 Stellar wallet authentication with persistent single-use
   challenges, JWT sessions, wallet identity persistence, and
   community-scoped authorisation enforced at the database level;
@@ -146,11 +155,12 @@ What exists today, verified against the repository:
 - CI validation including Prisma client generation, schema validation,
   migrations and integration tests.
 
-What does **not** exist yet: Members/Roles/Passes/Access endpoints,
-member or role management, ownership transfer, community deletion, pass
-issuance, access evaluation wiring, Redis usage, and Soroban contracts.
-The Community HTTP API exists on the implementation branch but must not
-be considered production-ready until later hardening phases.
+What does **not** exist yet: Passes/Access endpoints, pass issuance,
+access evaluation wiring, ownership transfer, community deletion,
+public self-registration or invitation flows, Redis usage, and Soroban
+contracts. The Community and administration HTTP APIs exist on the
+implementation branch but must not be considered production-ready until
+later hardening phases.
 
 Additional functionality is being added through scoped contributor issues.
 
