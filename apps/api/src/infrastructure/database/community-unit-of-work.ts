@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { AppError } from "../../errors/app-error.js";
 import type {
   CommunityTransactionScope,
   CommunityUnitOfWork
@@ -6,11 +7,18 @@ import type {
 import { PrismaAuthorisationRepository } from "./authorisation.repository.js";
 import { PrismaCommunityRepository } from "./community.repository.js";
 
-const MAX_SERIALIZATION_ATTEMPTS = 5;
+const MAX_SERIALIZATION_ATTEMPTS = 8;
 // See administration-unit-of-work.ts: remote/pooled PostgreSQL can
 // exceed Prisma's 5s default interactive-transaction timeout.
 const TX_MAX_WAIT_MS = 15_000;
 const TX_TIMEOUT_MS = 30_000;
+
+// Jittered backoff between serialization retries: immediate retries
+// tend to collide with the same concurrent transactions under SSI.
+function serializationRetryDelayMs(attempt: number): number {
+  const base = 25 * attempt;
+  return base + Math.floor(Math.random() * base);
+}
 
 function isRetryableTransactionError(error: unknown): boolean {
   // P2034: serialization failure / deadlock. P2028: transaction
@@ -57,9 +65,20 @@ export class PrismaCommunityUnitOfWork implements CommunityUnitOfWork {
         );
       } catch (error) {
         lastError = error;
-        if (!isRetryableTransactionError(error) || attempt === MAX_SERIALIZATION_ATTEMPTS) {
+        if (!isRetryableTransactionError(error)) {
           throw error;
         }
+        if (attempt === MAX_SERIALIZATION_ATTEMPTS) {
+          // Bounded retries exhausted: surface a retryable conflict
+          // rather than a raw driver error.
+          throw new AppError(
+            "CONFLICT",
+            "The operation conflicted with concurrent modifications. Please retry."
+          );
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, serializationRetryDelayMs(attempt))
+        );
       }
     }
     throw lastError;

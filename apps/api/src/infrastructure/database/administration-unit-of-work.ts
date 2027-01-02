@@ -9,13 +9,20 @@ import { PrismaMemberRepository } from "./member.repository.js";
 import { PrismaRoleRepository } from "./role.repository.js";
 import { PrismaWalletRepository } from "./wallet.repository.js";
 
-const MAX_SERIALIZATION_ATTEMPTS = 5;
+const MAX_SERIALIZATION_ATTEMPTS = 8;
 // Interactive transactions over remote/pooled PostgreSQL can exceed
 // Prisma's 5s default when a Serializable tx waits on the community
 // row lock; give the callback generous bounds instead of surfacing
 // P2028 mid-mutation.
 const TX_MAX_WAIT_MS = 15_000;
 const TX_TIMEOUT_MS = 30_000;
+
+// Jittered backoff between serialization retries: immediate retries
+// tend to collide with the same concurrent transactions under SSI.
+function serializationRetryDelayMs(attempt: number): number {
+  const base = 25 * attempt;
+  return base + Math.floor(Math.random() * base);
+}
 
 function isRetryableTransactionError(error: unknown): boolean {
   // P2034: serialization failure / deadlock. P2028: the interactive
@@ -85,6 +92,9 @@ export class PrismaAdministrationUnitOfWork
             "The operation conflicted with concurrent modifications. Please retry."
           );
         }
+        await new Promise((resolve) =>
+          setTimeout(resolve, serializationRetryDelayMs(attempt))
+        );
       }
     }
     throw lastError;
